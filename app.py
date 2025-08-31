@@ -33,7 +33,7 @@ CSS = """
 # Cached sheet read
 # =================
 @st.cache_data(show_spinner=False)
-def read_sheet(xlsx_bytes: bytes, sheet: str):
+def read_sheet(xlsx_bytes, sheet: str):
     with io.BytesIO(xlsx_bytes) as bio:
         return pd.read_excel(bio, sheet_name=sheet)
 
@@ -45,7 +45,7 @@ def _ensure_script_exists():
 # ===========================
 # CLI builder for your script
 # ===========================
-def build_cli_args(params: dict) -> list[str]:
+def build_cli_args(params: dict):
     args = ["--input", params["input_path"], "--output", params["output_path"]]
 
     def add_flag(name: str, value):
@@ -98,6 +98,9 @@ def build_cli_args(params: dict) -> list[str]:
     if params["road_engine"] != "none":
         add_flag("--router_url", params["router_url"])  # only when using OSRM
 
+    # NEW: Day-KM computation mode (route | table)
+    add_flag("--router_mode", params.get("router_mode", "route"))
+
     add_flag("--cache_precision", params["cache_precision"])
     if params["verbose"]:
         args.append("--verbose")
@@ -137,8 +140,58 @@ def fit_bounds(df: pd.DataFrame):
     zoom = max(2, min(14, int(12 - math.log(max(span, 1e-4), 2) - 1)))
     return bounds, center, zoom
 
+# --- OSRM helpers: draw real road polyline (ferry excluded) ---
+@st.cache_data(show_spinner=False, ttl=86400)
+def _osrm_segment_geojson(base_url: str, lon1: float, lat1: float, lon2: float, lat2: float,
+                          overview: str = "simplified"):
+    """Return list of (lat, lon) along the road route from A->B using OSRM /route.
+    Falls back to [] on failure. Cached per segment."""
+    try:
+        import requests
+        url = f"{base_url.rstrip('/')}/route/v1/driving/{lon1:.5f},{lat1:.5f};{lon2:.5f},{lat2:.5f}"
+        params = {
+            "overview": overview,          # "simplified" or "full"
+            "geometries": "geojson",
+            "steps": "false",
+            "alternatives": "false",
+            "exclude": "ferry",            # ⛴️ never take ferries
+            "continue_straight": "true",
+        }
+        r = requests.get(url, params=params, timeout=8)
+        r.raise_for_status()
+        data = r.json()
+        coords = data["routes"][0]["geometry"]["coordinates"]  # [[lon,lat], ...]
+        return [(lat, lon) for lon, lat in coords]
+    except Exception:
+        return []
+
+def _draw_polyline_real_or_straight(fmap, latlon_points, color: str,
+                                    draw_real: bool, router_url: str, overview: str = "simplified"):
+    """Draw real road polyline via OSRM when draw_real=True; otherwise straight."""
+    if not latlon_points or len(latlon_points) < 2:
+        return
+    if draw_real and router_url:
+        # Build by chaining segment routes (safer than one giant request)
+        all_latlon = []
+        for (lat1, lon1), (lat2, lon2) in zip(latlon_points[:-1], latlon_points[1:]):
+            seg = _osrm_segment_geojson(router_url, lon1, lat1, lon2, lat2, overview=overview)
+            if seg:
+                if not all_latlon:
+                    all_latlon.extend(seg)
+                else:
+                    all_latlon.extend(seg[1:])  # avoid duplicating junction
+            else:
+                if not all_latlon:
+                    all_latlon.extend([(lat1, lon1), (lat2, lon2)])
+                else:
+                    all_latlon.append((lat2, lon2))
+        folium.PolyLine(all_latlon, color=color, weight=4, opacity=0.95).add_to(fmap)
+    else:
+        folium.PolyLine(latlon_points, color=color, weight=4, opacity=0.9).add_to(fmap)
+
 def build_leaflet(schedule_df: pd.DataFrame,
-                  merch_filter, day_filter, cluster_filter, city_filter):
+                  merch_filter, day_filter, cluster_filter, city_filter,
+                  *, draw_real_routes: bool = False, router_url: str = "", overview: str = "simplified"):
     df = schedule_df.copy()
     if "Store" not in df.columns and "Store Name" in df.columns:
         df = df.rename(columns={"Store Name": "Store"})
@@ -160,12 +213,14 @@ def build_leaflet(schedule_df: pd.DataFrame,
     for (m_id, day), g in df.sort_values(["Merchandiser", "Day", "Seq"]) \
                             .groupby(["Merchandiser", "Day"], sort=False):
         color = color_for_merch(m_id)
-        coords_latlon = g[["Lat", "Long"]].to_numpy().tolist()
-        if len(coords_latlon) >= 2:
-            folium.PolyLine(
-                coords_latlon, color=color, weight=4, opacity=0.9,
-                tooltip=f"{m_id} — {day}"
-            ).add_to(fmap)
+        latlon = [(float(r["Lat"]), float(r["Long"])) for _, r in g.iterrows()]
+
+        # draw polyline: real road via OSRM or straight fallback
+        _draw_polyline_real_or_straight(
+            fmap, latlon, color,
+            draw_real=draw_real_routes, router_url=router_url, overview=overview
+        )
+
         for _, r in g.iterrows():
             folium.CircleMarker(
                 location=[float(r["Lat"]), float(r["Long"])],
@@ -290,18 +345,34 @@ if view == "map":
             sort_key=week_key,
         )
 
+    # --- draw-mode controls (only for Map view) ---
+    cc1, cc2, cc3 = st.columns([1, 1.4, 1])
+    with cc1:
+        draw_real_routes = st.toggle("Draw road routes (OSRM)", value=False,
+                                     help="When on, polylines follow the OSRM driving route (no ferries).")
+    with cc2:
+        router_url_map = st.text_input("OSRM URL for map", value="http://localhost:5050",
+                                       help="Used only for drawing on the map.")
+    with cc3:
+        overview = st.selectbox("Detail", options=["simplified", "full"], index=0,
+                                help="Polyline detail from OSRM. 'simplified' is faster.")
+
     fmap, filtered_df = build_leaflet(
         sched_df,
         merch_filter=sel_merch,
         day_filter=sel_days,
         cluster_filter=sel_clusters,
-        city_filter=sel_cities
+        city_filter=sel_cities,
+        draw_real_routes=draw_real_routes,
+        router_url=router_url_map,
+        overview=overview,
     )
     st_folium(fmap, width=None, height=650)
 
     st.caption(
         f"{len(filtered_df)} stops shown • "
-        f"{len(filtered_df[['Merchandiser','Day']].drop_duplicates())} day-routes."
+        f"{len(filtered_df[['Merchandiser','Day']].drop_duplicates())} day-routes • "
+        f"Draw mode: {'OSRM road' if draw_real_routes else 'straight'}"
     )
 
 # -------------
@@ -357,10 +428,13 @@ else:
                                help="When enabled, the planner queries OSRM driving distance (ferries excluded).")
         if use_road:
             road_engine = "osrm"
-            router_url = st.text_input("OSRM router URL", value="https://router.project-osrm.org")
+            router_url = st.text_input("OSRM router URL", value="http://localhost:5050")
+            router_mode = st.selectbox("Day KM mode", options=["table","route"], index=0,
+                                       help="How day hop distances are computed in reports. 'table' batches hops and is faster.")
         else:
             road_engine = "none"
             router_url = ""
+            router_mode = "route"
 
         st.divider(); st.subheader("Merchandisers (optional)")
         use_fixed_pool = st.checkbox("Use a fixed merch pool (exact count or explicit names)", value=False)
@@ -385,7 +459,6 @@ else:
         else:
             fixed_strict_capacity = False
 
-        st.divider(); st.subheader("Merge underutilized")
         st.divider(); st.subheader("Post-processing")
         compress_days = st.checkbox(
             "Compress days after scheduling",
@@ -393,6 +466,7 @@ else:
             help="Pack each merch's visits into as few days as possible without breaking capacity & distance rules."
         )
 
+        st.divider(); st.subheader("Merge underutilized")
         merge_utilization_threshold = st.slider("Utilization threshold (0 disables)", 0.0, 1.0, 0.0, 0.05)
         merge_cross_cluster = st.checkbox("Allow cross-cluster merge", value=False)
 
@@ -425,8 +499,8 @@ else:
                 fixed_strict_capacity=fixed_strict_capacity,
                 # Merge & misc
                 merge_utilization_threshold=merge_utilization_threshold, merge_cross_cluster=merge_cross_cluster,
-                # Road distance
-                road_engine=road_engine, router_url=router_url,
+                # Road distance + report hop mode
+                road_engine=road_engine, router_url=router_url, router_mode=router_mode,
                 cache_precision=cache_precision, verbose=verbose,
                 compress_days=compress_days,
             )
