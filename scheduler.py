@@ -566,115 +566,133 @@ def merge_underutilized(
     distance_model: str,
     threshold: float,
     cross_cluster: bool = False,
-    # NEW:
+    # enhanced options
     road_engine: str = "none",
     router_url: Optional[str] = None,
     allow_new_days: bool = True,
     avg_speed_kmph: float = 30.0,
     default_travel: Optional[float] = None,
-    distance_scope: str = "all_day",
+    distance_scope: str = "all_day",  # "all_day" | "adjacent"
 ) -> pd.DataFrame:
     """
-    Move visits from underutilized merchs to others.
-    - If allow_new_days=True, we may open an empty day on the target merch to absorb work.
-    - Distance guard honors `distance_scope` and OSRM.
-    - Capacity uses *real* added travel (0 on first visit of an empty day; else from last hop).
+    Merge low-utilization merchs into others while respecting:
+      - daily capacity (minutes)
+      - no duplicate (Store, City) on the same day for a merch
+      - max_km_same_day with either 'all_day' (check vs all) or 'adjacent' (check vs last)
+
+    Enhancements:
+      • allow_new_days=True lets a target merch take work on a day it didn't previously use.
+      • distance checks use OSRM/haversine via dist_km(..., road_engine=..., router_url=...).
+      • capacity check estimates the extra travel minutes caused by this move.
     """
-    if schedule_df is None or schedule_df.empty or threshold <= 0:
+    if threshold <= 0:
         return schedule_df
 
     df = schedule_df.copy().reset_index(drop=True)
+
+    # Minutes already committed on each row (duration + current travel minutes)
     df["_VisitMin"] = (
-        pd.to_numeric(df["Duration"], errors="coerce").fillna(0.0)
-        + pd.to_numeric(df.get("ActualTravel", 0.0), errors="coerce").fillna(0.0)
+        pd.to_numeric(df.get("Duration", 0.0), errors="coerce").fillna(0.0) +
+        pd.to_numeric(df.get("ActualTravel", 0.0), errors="coerce").fillna(0.0)
     )
 
-    # Universe of day labels (for opening empty days on target merch if needed)
+    # Keep the full set of day labels so we can "open" new days when allowed
     all_days = df["Day"].astype(str).drop_duplicates().tolist()
 
     def day_load(merch, day) -> float:
-        sel = (df["Merchandiser"] == merch) & (df["Day"] == day)
+        sel = (df["Merchandiser"] == merch) & (df["Day"].astype(str) == str(day))
         return float(df.loc[sel, "_VisitMin"].sum())
 
+    def last_latlon_for_day(merch, day):
+        sel = (df["Merchandiser"] == merch) & (df["Day"].astype(str) == str(day))
+        if not df.loc[sel].empty:
+            last = df.loc[sel].sort_values("Seq").iloc[-1]
+            lat, lon = last.get("Lat"), last.get("Long")
+            if pd.notna(lat) and pd.notna(lon):
+                return float(lat), float(lon)
+        return None, None
+
     def ok_same_day(target_merch, target_day, row) -> bool:
-        sel = (df["Merchandiser"] == target_merch) & (df["Day"] == target_day)
-        current = float(df.loc[sel, "_VisitMin"].sum())
-
-        # added travel minutes (if default_travel is set, use it; else from last hop; 0 if day is empty)
-        if default_travel is not None:
-            travel_min = float(default_travel)
-        else:
-            last = df.loc[sel].sort_values("Seq")[["Lat", "Long"]].dropna().tail(1)
-            if not last.empty and pd.notna(row["Lat"]) and pd.notna(row["Long"]):
-                last_lat, last_lon = float(last.iloc[0]["Lat"]), float(last.iloc[0]["Long"])
-                km = dist_km(
-                    last_lat, last_lon, row["Lat"], row["Long"],
-                    model=distance_model, road_engine=road_engine, router_url=router_url
-                )
-                travel_min = (km / avg_speed_kmph) * 60.0 if avg_speed_kmph > 0 else 0.0
-            else:
-                travel_min = 0.0
-
-        extra = float(row["Duration"]) + travel_min
-        if current + extra > daily_capacity:
+        # no duplicate store/city on same day
+        sel = (df["Merchandiser"] == target_merch) & (df["Day"].astype(str) == str(target_day))
+        if ((df.loc[sel, "Store"] == row["Store"]) & (df.loc[sel, "City"] == row["City"])).any():
             return False
 
-        # distance rule
-        if max_km_same_day and max_km_same_day > 0 and pd.notna(row["Lat"]) and pd.notna(row["Long"]):
+        # distance guard
+        if max_km_same_day and max_km_same_day > 0 and pd.notna(row.get("Lat")) and pd.notna(row.get("Long")):
             coords = df.loc[sel, ["Lat", "Long"]].dropna()
             if not coords.empty:
                 if distance_scope == "adjacent":
-                    last = coords.tail(1)
-                    if not last.empty:
-                        lat, lon = float(last.iloc[0]["Lat"]), float(last.iloc[0]["Long"])
-                        km = dist_km(lat, lon, row["Lat"], row["Long"],
+                    prev_lat, prev_lon = last_latlon_for_day(target_merch, target_day)
+                    if prev_lat is not None and prev_lon is not None:
+                        km = dist_km(prev_lat, prev_lon, row["Lat"], row["Long"],
                                      model=distance_model, road_engine=road_engine, router_url=router_url)
                         if km > max_km_same_day:
                             return False
-                else:  # all_day
+                else:
+                    # all_day: check vs all existing stops that day
                     for lat, lon in coords.itertuples(index=False, name=None):
                         km = dist_km(lat, lon, row["Lat"], row["Long"],
                                      model=distance_model, road_engine=road_engine, router_url=router_url)
                         if km > max_km_same_day:
                             return False
+
+        # capacity guard — estimate extra minutes for this placement
+        if default_travel is not None:
+            extra_travel_min = float(default_travel)
+        else:
+            extra_travel_min = 0.0
+            if distance_scope == "adjacent":
+                prev_lat, prev_lon = last_latlon_for_day(target_merch, target_day)
+                if prev_lat is not None and prev_lon is not None and pd.notna(row.get("Lat")) and pd.notna(row.get("Long")):
+                    km = dist_km(prev_lat, prev_lon, row["Lat"], row["Long"],
+                                 model=distance_model, road_engine=road_engine, router_url=router_url)
+                    extra_travel_min = (km / float(avg_speed_kmph)) * 60.0
+
+        # minutes to add if we place row on this (merch, day)
+        row_minutes = float(pd.to_numeric(row.get("Duration", 0.0), errors="coerce")) + float(extra_travel_min)
+        if day_load(target_merch, target_day) + row_minutes > float(daily_capacity):
+            return False
+
         return True
 
     changed_any = False
 
+    # Split by cluster if required
     def cluster_masks(_df, cross):
         if cross:
             return [("ALL", np.ones(len(_df), dtype=bool))]
-        else:
-            ids = sorted(_df["Cluster"].dropna().unique().tolist())
-            return [(cid, _df["Cluster"] == cid) for cid in ids]
+        ids = sorted(_df["Cluster"].dropna().unique().tolist())
+        return [(cid, _df["Cluster"] == cid) for cid in ids]
 
     for cluster_id, c_mask in cluster_masks(df, cross_cluster):
         improved = True
         while improved:
             improved = False
+
+            # Current daily totals for utilization
             daily = (
                 df.loc[c_mask]
                 .groupby(["Merchandiser", "Day"], as_index=False)["_VisitMin"]
-                .sum()
-                .rename(columns={"_VisitMin": "DailyMin"})
+                .sum().rename(columns={"_VisitMin": "DailyMin"})
             )
             if daily.empty:
                 continue
 
             util = (daily.groupby("Merchandiser")["DailyMin"].mean() / float(daily_capacity)).sort_values()
+            # order: small/empty merchs first
             order = util.index.tolist()
             order.sort(key=lambda m: (len(df.loc[c_mask & (df["Merchandiser"] == m)]), util.get(m, 1.0)))
 
             for low_merch in order:
-                if util.get(low_merch, 1.0) >= threshold:
+                if util.get(low_merch, 1.0) >= float(threshold):
                     continue
 
                 low_rows = df.loc[c_mask & (df["Merchandiser"] == low_merch)]
                 if low_rows.empty:
                     continue
 
-                candidates_mask = c_mask & (df["Merchandiser"] != low_merch)
-                targets = df.loc[candidates_mask, "Merchandiser"].drop_duplicates().tolist()
+                targets = df.loc[c_mask & (df["Merchandiser"] != low_merch), "Merchandiser"].drop_duplicates().tolist()
                 moved_any = False
 
                 for idx in low_rows.index.tolist():
@@ -682,18 +700,20 @@ def merge_underutilized(
                     placed = False
 
                     for tgt in targets:
-                        # current days
-                        cand_days = df.loc[(df["Merchandiser"] == tgt) & c_mask, "Day"].drop_duplicates().tolist()
-                        # optionally allow opening empty days on target merch
                         if allow_new_days:
-                            cand_days = cand_days + [d for d in all_days if d not in cand_days]
-                        # try least-loaded day first
+                            cand_days = list(all_days)
+                        else:
+                            cand_days = df.loc[(df["Merchandiser"] == tgt) & c_mask, "Day"].astype(str).drop_duplicates().tolist()
+
+                        # densify: try less-loaded days first
                         cand_days.sort(key=lambda d: day_load(tgt, d))
 
                         for tgt_day in cand_days:
                             if ok_same_day(tgt, tgt_day, row):
+                                # commit move
                                 df.at[idx, "Merchandiser"] = tgt
                                 df.at[idx, "Day"] = tgt_day
+                                # keep _VisitMin as-is; we re-sequence later, and travel minutes can be recomputed post-merge
                                 placed = True
                                 moved_any = True
                                 changed_any = True
@@ -701,10 +721,12 @@ def merge_underutilized(
                         if placed:
                             break
 
+                # If we emptied a merch entirely, loop again to try more merges
                 if moved_any and df.loc[c_mask & (df["Merchandiser"] == low_merch)].empty:
                     improved = True
 
     if changed_any:
+        # Re-sequence inside each (merch, day)
         df = df.sort_values(["Merchandiser", "Day", "Seq"]).copy()
         df["Seq"] = df.groupby(["Merchandiser", "Day"]).cumcount() + 1
 
@@ -1023,6 +1045,15 @@ def main():
     print(f"👥 Total merchandisers used: {used_merch}")
     if unsched is not None and not unsched.empty:
         print(f"🧭 Unscheduled visits: {len(unsched)} (see 'Unscheduled' sheet)")
+    
+    sched, day_km, merch_km = compute_day_km(sched, distance_model=args.distance_model, road_engine=args.road_engine, router_url=args.router_url, router_mode=args.router_mode)
+
+    # --- B) (Optional) Backfill travel minutes from HopKM using --speed
+    if args.default_travel is None or float(args.default_travel) == 0.0:
+        if "HopKM" in sched.columns:
+            hop = pd.to_numeric(sched["HopKM"], errors="coerce").fillna(0.0)
+            sched["ActualTravel"] = (hop / float(args.speed)) * 60.0
+
 
     sched["PerVisit_Minutes"] = pd.to_numeric(sched["Duration"], errors="coerce").fillna(0.0) + pd.to_numeric(sched.get("ActualTravel", 0.0), errors="coerce").fillna(0.0)
 
@@ -1037,7 +1068,7 @@ def main():
     for _, r in workload_summary.sort_values("Merchandiser").iterrows():
         print(f"- {r['Merchandiser']}: avg/day={int(round(r['AvgMinutesPerActiveDay']))} min, avg/week={int(round(r['AvgMinutesPerWeek']))} min")
 
-    sched, day_km, merch_km = compute_day_km(sched, distance_model=args.distance_model, road_engine=args.road_engine, router_url=args.router_url, router_mode=args.router_mode)
+    
     grand_total_km = float(merch_km["TotalKM"].sum()) if not merch_km.empty else 0.0
     print(f"\n🚗 Total travel distance: {grand_total_km:.1f} km")
 
