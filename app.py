@@ -190,7 +190,7 @@ else:
 
         st.divider(); st.subheader("Frequency")
         frequency_period = st.selectbox("Default frequency period", options=["week","month"], index=0)
-        month_weeks = st.number_input("Weeks per month (for 'month' frequency)", min_value=3.0, max_value=6.0, value=4.345, step=0.001, format="%.3f")
+        month_weeks = st.number_input("Weeks per month (for 'month' frequency)", min_value=2.0, max_value=6.0, value=4.345, step=0.001, format="%.3f")
 
         st.divider(); st.subheader("Merchandisers (optional)")
         use_fixed_pool = st.checkbox("Use a fixed merch pool (exact count or explicit names)", value=False)
