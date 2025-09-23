@@ -3,18 +3,27 @@
 
 """
 Merchandiser scheduler — strict stickiness, zero over-capacity (auto-expand crews)
+with detailed UNSCHEDULED reason reporting.
 
-This version adds **land (road) distance** support via OSRM without touching other logic:
-- New CLI flags: `--road_engine {none,osrm}` and `--router_url` (default public OSRM).
-- When `--road_engine osrm` is provided, distance/time use **driving distance** (ferry excluded),
-  otherwise we keep your existing straight-line models.
-- All other behavior stays the same (even visit distribution, capacity rules, fixed pool, reporting, etc.).
+What's included (unchanged vs your latest):
+- Road-network distances via OSRM (and haversine/geodesic fallback).
+- Haversine-only mode supported too.
+- Duplicate (Store, City) guard in planner & compressor (no two visits same day).
+- Optional minimum spacing between same-store visits: --min_gap_days (in workdays).
+- Radius or KMeans clustering.
+- Fixed pool (--merch_count / --merch_names) or auto-expand crews.
+- Optional day compression that keeps distance/capacity/duplicate/gap rules.
+- Day/weekly KM and workload summaries, effort-based merch estimates.
 
-Additionally, merge step can now:
-- move visits across clusters if `--merge_cross_cluster` is set (existing),
-- open **new empty days** on a target merch to absorb work (`allow_new_days=True`),
-- compute added travel minutes realistically (0 on first visit of an empty day; else from last hop),
-- honor `--distance_scope {all_day,adjacent}` and OSRM during merge.
+NEW:
+- Per-visit reason tracking whenever a visit cannot be placed:
+  * capacity
+  * duplicate_same_day
+  * distance_all_day / distance_adjacent
+  * min_gap_days
+  * missing_gps (Lat/Long)
+  * no_slot_found (fallback category)
+- Writes detailed reasons to Unscheduled sheet and prints a console breakdown.
 """
 
 from __future__ import annotations
@@ -23,7 +32,7 @@ import argparse
 import logging
 import math
 import sys
-from collections import defaultdict
+from collections import defaultdict, Counter
 from functools import lru_cache
 from hashlib import md5
 from typing import List, Tuple, Optional, Dict, Any
@@ -32,7 +41,7 @@ from typing import List, Tuple, Optional, Dict, Any
 try:
     import numpy as np
     import pandas as pd
-except ImportError as e:
+except ImportError:
     print("This script requires numpy and pandas. Install with: pip install numpy pandas", file=sys.stderr)
     raise
 
@@ -47,6 +56,7 @@ try:
 except ImportError:
     print("This script requires scikit-learn. Install with: pip install scikit-learn", file=sys.stderr)
     raise
+
 
 # =========================
 # Distance helpers + caching
@@ -107,7 +117,7 @@ def _osrm_distance_km_cached(lat1, lon1, lat2, lon2, base_url: str) -> float:
             "alternatives": "false",
             "steps": "false",
             "annotations": "distance",
-            "exclude": "ferry",  # avoid sea routes
+            "exclude": "ferry",
             "continue_straight": "true",
         }
         r = requests.get(url, params=params, timeout=8)
@@ -138,6 +148,63 @@ def dist_km(lat1, lon1, lat2, lon2, model: str, *, road_engine: Optional[str] = 
     return cached_distance(lat1, lon1, lat2, lon2)
 
 
+
+# ----------------------------
+# Intra-day route optimization (zig-zag fix; uses existing dist_km)
+# ----------------------------
+def _order_nearest_neighbor(visits, *, distance_model: str, road_engine: str, router_url: Optional[str]):
+    pts = [v for v in visits if pd.notna(v.get("Lat")) and pd.notna(v.get("Long"))]
+    missing = [v for v in visits if v not in pts]
+    if len(pts) <= 2:
+        return visits[:]
+    # centroid seed
+    cy = sum(float(p["Lat"]) for p in pts) / len(pts)
+    cx = sum(float(p["Long"]) for p in pts) / len(pts)
+    def d_cent(i):
+        q = pts[i]
+        return dist_km(cy, cx, float(q["Lat"]), float(q["Long"]), distance_model, road_engine=road_engine, router_url=router_url)
+    start_idx = min(range(len(pts)), key=d_cent)
+    unvisited = set(range(len(pts)))
+    order = []
+    cur = start_idx
+    while unvisited:
+        order.append(cur); unvisited.remove(cur)
+        if not unvisited:
+            break
+        clat, clon = float(pts[cur]["Lat"]), float(pts[cur]["Long"])
+        def d(j):
+            q = pts[j]
+            return dist_km(clat, clon, float(q["Lat"]), float(q["Long"]), distance_model, road_engine=road_engine, router_url=router_url)
+        cur = min(unvisited, key=d)
+    return [pts[i] for i in order] + missing
+
+def _two_opt_once(visits, *, distance_model: str, road_engine: str, router_url: Optional[str]):
+    best = visits[:]
+    n = len(best)
+    if n < 4:
+        return best
+    improved = False
+    for i in range(1, n-2):
+        for k in range(i+1, n-1):
+            A, B = best[i-1], best[i]
+            C, D = best[k], best[k+1]
+            if any(pd.isna(x.get("Lat")) or pd.isna(x.get("Long")) for x in (A,B,C,D)):
+                continue
+            cur = (dist_km(float(A["Lat"]), float(A["Long"]), float(B["Lat"]), float(B["Long"]), distance_model, road_engine=road_engine, router_url=router_url) +
+                   dist_km(float(C["Lat"]), float(C["Long"]), float(D["Lat"]), float(D["Long"]), distance_model, road_engine=road_engine, router_url=router_url))
+            alt = (dist_km(float(A["Lat"]), float(A["Long"]), float(C["Lat"]), float(C["Long"]), distance_model, road_engine=road_engine, router_url=router_url) +
+                   dist_km(float(B["Lat"]), float(B["Long"]), float(D["Lat"]), float(D["Long"]), distance_model, road_engine=road_engine, router_url=router_url))
+            if alt + 1e-9 < cur:
+                best[i:k+1] = list(reversed(best[i:k+1]))
+                improved = True
+    return best
+
+def reorder_day_visits(visits, *, distance_model: str, road_engine: str, router_url: Optional[str]):
+    """Greedy NN + one-pass 2-opt; preserves non-GPS items at end in original order."""
+    if len(visits) < 3:
+        return visits[:]
+    return _two_opt_once(_order_nearest_neighbor(visits, distance_model=distance_model, road_engine=road_engine, router_url=router_url),
+                         distance_model=distance_model, road_engine=road_engine, router_url=router_url)
 # =========================
 # Data prep + clustering
 # =========================
@@ -153,17 +220,21 @@ def load_and_prepare_data(
 ) -> pd.DataFrame:
     df = pd.read_excel(file_path)
 
+    # normalize numeric columns
     for col in ["Lat", "Long", "Estimated Duration In a store", "Estimated Travel Time", "Frequency", "Cluster"]:
         if col in df.columns:
             df[col] = pd.to_numeric(df[col], errors="coerce")
 
+    # required inputs
     required = ["City", "Store Name", "Estimated Duration In a store", "Frequency"]
     missing = [c for c in required if c not in df.columns]
     if missing:
         raise ValueError(f"Missing required columns: {missing}")
 
+    # drop rows without duration/frequency
     df = df.dropna(subset=["Estimated Duration In a store", "Frequency"]).copy()
 
+    # if Cluster provided, keep it
     if "Cluster" in df.columns and df["Cluster"].notna().any():
         df["Cluster"] = df["Cluster"].fillna(0).astype(int)
         logging.info("ℹ️ Using existing Cluster column from input.")
@@ -186,7 +257,8 @@ def load_and_prepare_data(
         db = DBSCAN(eps=eps_rad, min_samples=1, metric="haversine", algorithm="ball_tree")
         labels = db.fit_predict(coords_rad)
         gps_df["Cluster"] = labels
-        logging.info(f"📦 Radius clustering (DBSCAN) eps={cluster_radius_km} km → clusters={labels.max()+1}")
+        ncl = int(labels.max()) + 1 if len(labels) else 0
+        logging.info(f"📦 Radius clustering (DBSCAN) eps={cluster_radius_km} km → clusters={ncl}")
     else:
         if clusters_override is not None and int(clusters_override) > 0:
             k = int(clusters_override)
@@ -211,7 +283,7 @@ def load_and_prepare_data(
 
 
 # =========================
-# Scheduler (store-level planning)
+# Scheduler (store-level planning) — with REASON TRACKING
 # =========================
 
 def schedule_with_constraints(
@@ -233,7 +305,8 @@ def schedule_with_constraints(
     fast: bool = False,
     road_engine: str = "none",
     router_url: Optional[str] = None,
-) -> Tuple[pd.DataFrame, pd.DataFrame]:
+    min_gap_days: int = 0,
+) -> Tuple[pd.DataFrame, pd.DataFrame, Counter]:
     df = full_df.copy()
 
     # ---- visits to plan ----
@@ -267,40 +340,10 @@ def schedule_with_constraints(
         return (
             pd.DataFrame(columns=["Store", "City", "Cluster", "Merchandiser", "Day", "Seq", "Duration", "ActualTravel", "Lat", "Long"]),
             pd.DataFrame(columns=["Store", "City", "Cluster", "Reason", "Duration", "Lat", "Long"]),
+            Counter(),
         )
 
     day_to_index = {d: i for i, d in enumerate(days)}
-
-    def week_of(day_label: str) -> int:
-        return int(day_label.split("-")[0].replace("Week", ""))
-
-    def evenly_spaced_targets(n_visits: int, total_slots: int, store_key: str) -> List[int]:
-        if n_visits <= 0:
-            return []
-        step = total_slots / float(n_visits)
-        frac = (_stable_id(store_key) % 997) / 997.0
-        start = frac * min(step, total_slots)
-        idxs = []
-        for i in range(n_visits):
-            x = (i + 0.5) * step + start
-            idx = int(min(total_total_slots - 1, max(0, math.floor(x))))  # typo fixed below
-            idxs.append(idx)
-        for i in range(1, len(idxs)):
-            if idxs[i] <= idxs[i - 1]:
-                idxs[i] = min(total_slots - 1, idxs[i - 1] + 1)
-        return idxs
-    # NOTE: the above evenly_spaced_targets is not used later; left intact.
-
-    def indices_by_closeness(target_idx: int, total: int) -> List[int]:
-        order, used = [], set()
-        for d in range(total):
-            for sgn in (0, -1, 1):
-                if d == 0 and sgn != 0:
-                    continue
-                j = target_idx + (d if sgn == 1 else (-d if sgn == -1 else 0))
-                if 0 <= j < total and j not in used:
-                    order.append(j); used.add(j)
-        return order
 
     # ===== Even-distribution helpers =====
     def even_weeks(n_visits: int, n_weeks: int) -> List[int]:
@@ -314,6 +357,7 @@ def schedule_with_constraints(
             for w in weeks_list:
                 if w not in used:
                     out.append(w); used.add(w); continue
+                # nearest free week
                 best = None
                 for d in range(1, n_weeks):
                     for s in (-1, 1):
@@ -356,74 +400,125 @@ def schedule_with_constraints(
     else:
         merch_schedules = {}
 
-    store_merch_map: Dict[str, str] = {}
     unscheduled: List[Dict[str, Any]] = []
+    reason_totals = Counter()
 
-    # planner helpers (works on a single merch calendar and returns a plan)
+    # planner helpers — tries to place all visits for a store on one merch (strict stickiness)
     def _try_place_store_on_merch(
-        merch: str, visits: List[Dict[str, Any]], *, cal: Dict[str, Any], skey: str,
+        merch: str, visits: List[Dict[str, Any]], *, cal: Dict[str, Any],
         base_rot_seed: int, max_km_same_day: float, distance_model: str,
         avg_speed_kmph: float, default_travel: Optional[float], daily_capacity: float,
-        distance_scope: str, fast: bool, road_engine: str, router_url: Optional[str]
+        distance_scope: str, fast: bool, road_engine: str, router_url: Optional[str],
+        min_gap_days: int, day_to_index: Dict[str, int],
+        reason_counter_accum: Counter,
     ) -> Optional[List[Tuple[str, float]]]:
+        # shadow state we mutate while simulating placements
         shadow = {d: {"total": float(cal[d]["total"]),
                       "last_lat": cal[d]["last_lat"],
                       "last_lon": cal[d]["last_lon"],
-                      "stores": set(cal[d]["stores"])} for d in days}
+                      "stores": set(cal[d]["stores"])} for d in cal}
 
-        def _can(day_label: str, v: Dict[str, Any]) -> Tuple[bool, float]:
+        # last placed day-index per (Store,City) for gap logic (seed from current calendar)
+        last_idx_by_store: Dict[Tuple[str, str], int] = {}
+        for dlab in cal:
+            for x in cal[dlab]["visits"]:
+                key = (x["Store"], x["City"])
+                last_idx_by_store[key] = max(last_idx_by_store.get(key, -10**9), day_to_index[dlab])
+
+        def _can(day_label: str, v: Dict[str, Any]) -> Tuple[bool, float, Optional[str]]:
+            # duplicate guard (use shadow!)
+            if (v["Store"], v["City"]) in shadow[day_label]["stores"]:
+                return (False, 0.0, "duplicate_same_day")
+
+            # min gap guard (workday slots)
+            if min_gap_days and min_gap_days > 0:
+                key = (v["Store"], v["City"])
+                prev_idx = last_idx_by_store.get(key, None)
+                if prev_idx is not None:
+                    cur_idx = day_to_index[day_label]
+                    if (cur_idx - prev_idx) < int(min_gap_days):
+                        return (False, 0.0, "min_gap_days")
+
+            # distance guard (only if there's at least one visit on that day)
             slot = shadow[day_label]
-            if (v["Store"], v["City"]) in cal[day_label]["stores"]:
-                return (False, 0.0)
             if max_km_same_day and cal[day_label]["visits"]:
-                if pd.notna(v["Lat"]) and pd.notna(v["Long"]):
-                    if distance_scope == "adjacent":
-                        if slot["last_lat"] is not None and slot["last_lon"] is not None:
-                            if dist_km(slot["last_lat"], slot["last_lon"], v["Lat"], v["Long"], model=distance_model, road_engine=road_engine, router_url=router_url) > max_km_same_day:
-                                return (False, 0.0)
-                    else:
-                        for x in cal[day_label]["visits"]:
-                            if all(pd.notna([x["Lat"], x["Long"], v["Lat"], v["Long"]])):
-                                if dist_km(x["Lat"], x["Long"], v["Lat"], v["Long"], model=distance_model, road_engine=road_engine, router_url=router_url) > max_km_same_day:
-                                    return (False, 0.0)
+                v_lat_ok = pd.notna(v.get("Lat")) and pd.notna(v.get("Long"))
+                if not v_lat_ok:
+                    # if distance constraint exists and we can't evaluate, consider as missing_gps
+                    return (False, 0.0, "missing_gps")
+                if distance_scope == "adjacent":
+                    if slot["last_lat"] is not None and slot["last_lon"] is not None:
+                        km = dist_km(slot["last_lat"], slot["last_lon"], v["Lat"], v["Long"],
+                                     model=distance_model, road_engine=road_engine, router_url=router_url)
+                        if km > max_km_same_day:
+                            return (False, 0.0, "distance_adjacent")
+                else:
+                    # all_day: check vs all existing stops that day (from *cal*, not shadow)
+                    for x in cal[day_label]["visits"]:
+                        if all(pd.notna([x.get("Lat"), x.get("Long"), v.get("Lat"), v.get("Long")])):
+                            km = dist_km(x["Lat"], x["Long"], v["Lat"], v["Long"],
+                                         model=distance_model, road_engine=road_engine, router_url=router_url)
+                            if km > max_km_same_day:
+                                return (False, 0.0, "distance_all_day")
+
+            # compute incremental travel minutes
             if default_travel is not None:
                 tmin = float(default_travel)
             else:
                 if slot["last_lat"] is not None and slot["last_lon"] is not None and pd.notna(v["Lat"]) and pd.notna(v["Long"]):
-                    km = dist_km(slot["last_lat"], slot["last_lon"], v["Lat"], v["Long"], model=distance_model, road_engine=road_engine, router_url=router_url)
+                    km = dist_km(slot["last_lat"], slot["last_lon"], v["Lat"], v["Long"],
+                                 model=distance_model, road_engine=road_engine, router_url=router_url)
                     tmin = (km / avg_speed_kmph) * 60.0
                 else:
                     tmin = 0.0
+
+            # capacity guard
             if slot["total"] + v["Duration"] + tmin > daily_capacity:
-                return (False, tmin)
-            return (True, tmin)
+                return (False, tmin, "capacity")
+
+            return (True, tmin, None)
 
         placements: List[Tuple[str, float]] = []
         base_rot = base_rot_seed
+
         for v in visits:
+            # prioritized day candidates
             cand_lists = []
             if v.get("PreferredDaysOrdered"):
-                cand_lists.append(v["PreferredDaysOrdered"])  # prioritized candidate days
+                cand_lists.append(v["PreferredDaysOrdered"])
             cand_lists.append([days[(base_rot + k) % L] for k in range(L)])  # global rotation fallback
 
             placed = False
+            local_fail_reasons = Counter()
+
             for lst in cand_lists:
-                # Densify: fill already-used days before opening a new one
+                # densify: fill already-used days before opening a new one
                 ordered = sorted(lst, key=lambda d: shadow[d]["total"], reverse=True)
                 for dlab in ordered:
-                    ok, tmin = _can(dlab, v)
+                    ok, tmin, why = _can(dlab, v)
                     if ok:
                         slot = shadow[dlab]
                         slot["total"] += v["Duration"] + tmin
                         if pd.notna(v["Lat"]) and pd.notna(v["Long"]):
                             slot["last_lat"], slot["last_lon"] = float(v["Lat"]), float(v["Long"])
+                        slot["stores"].add((v["Store"], v["City"]))  # mark store on that day
                         placements.append((dlab, tmin))
+                        # update last index for gap logic
+                        last_idx_by_store[(v["Store"], v["City"])] = day_to_index[dlab]
                         placed = True
                         break
+                    else:
+                        local_fail_reasons[why or "no_slot_found"] += 1
                 if placed:
                     break
+
             if not placed:
-                return None
+                # accumulate the most common reason for this visit on this merch attempt
+                top_reason, _ = (local_fail_reasons.most_common(1)[0]
+                                 if local_fail_reasons else ("no_slot_found", 1))
+                reason_counter_accum[top_reason] += 1
+                return None  # if any visit in this store fails, whole store plan fails on this merch
+
         return placements
 
     # build tasks per cluster → per store
@@ -440,7 +535,6 @@ def schedule_with_constraints(
             is_month = (str(row.get("_FreqPeriod", "week")).lower() == "month")
 
             if is_month:
-                # MONTHLY: spread across weeks, one per week when possible
                 target_weeks = even_weeks(total_v, weeks)
                 base_rot = _stable_id(store_key) % workdays
                 for i, wk in enumerate(target_weeks):
@@ -472,27 +566,27 @@ def schedule_with_constraints(
                         })
 
         for (store, city), visits in tasks_by_store.items():
-            skey = f"{store}|{city}"
-            base_rot = _stable_id(skey) % L
+            base_rot = _stable_id(f"{store}|{city}") % L
 
-            if fixed_mode:
-                merch_pool = list(merch_schedules.keys())
-            else:
-                merch_pool = list(merch_schedules.keys())
+            # merch pool: create at least one if auto mode and empty
+            if not merch_schedules:
+                merch_schedules["Merch_1"] = {d: {"total": 0.0, "visits": [], "stores": set(), "last_lat": None, "last_lon": None} for d in days}
 
-            best_choice: Optional[Tuple[str, List[Tuple[str, float]], float]] = None
+            # reason accumulators across merch attempts for this store
+            try_reasons = Counter()
 
-            for merch in merch_pool:
-                cal = merch_schedules[merch]
+            # try existing merchs first
+            best_choice: Optional[Tuple[str, List[Tuple[str, float]], Tuple[float, float]]] = None
+            for merch, cal in merch_schedules.items():
                 plan = _try_place_store_on_merch(
-                    merch, visits, cal=cal, skey=skey, base_rot_seed=base_rot,
+                    merch, visits, cal=cal, base_rot_seed=base_rot,
                     max_km_same_day=max_km_same_day, distance_model=distance_model,
                     avg_speed_kmph=avg_speed_kmph, default_travel=default_travel,
                     daily_capacity=daily_capacity, distance_scope=distance_scope, fast=fast,
-                    road_engine=road_engine, router_url=router_url,
+                    road_engine=road_engine, router_url=router_url, min_gap_days=min_gap_days,
+                    day_to_index=day_to_index, reason_counter_accum=try_reasons,
                 )
                 if plan is not None:
-                    # score: total minutes added + tie-breaker worst final day load (stable choice)
                     impacted = {}
                     add_min = 0.0
                     for (dlab, tmin), v in zip(plan, visits):
@@ -504,27 +598,44 @@ def schedule_with_constraints(
                     if (best_choice is None) or (score < best_choice[2]):
                         best_choice = (merch, plan, score)
 
+            # if none fit, open a new merch (auto-expansion) unless fixed pool
             if best_choice is None and not fixed_mode:
                 new_merch = f"Merch_{len(merch_schedules) + 1}"
                 merch_schedules[new_merch] = {d: {"total": 0.0, "visits": [], "stores": set(), "last_lat": None, "last_lon": None} for d in days}
                 cal = merch_schedules[new_merch]
                 plan = _try_place_store_on_merch(
-                    new_merch, visits, cal=cal, skey=skey, base_rot_seed=base_rot,
+                    new_merch, visits, cal=cal, base_rot_seed=base_rot,
                     max_km_same_day=max_km_same_day, distance_model=distance_model,
                     avg_speed_kmph=avg_speed_kmph, default_travel=default_travel,
                     daily_capacity=daily_capacity, distance_scope=distance_scope, fast=fast,
-                    road_engine=road_engine, router_url=router_url,
+                    road_engine=road_engine, router_url=router_url, min_gap_days=min_gap_days,
+                    day_to_index=day_to_index, reason_counter_accum=try_reasons,
                 )
                 if plan is not None:
                     add_min = sum(v["Duration"] + tmin for (dlab, tmin), v in zip(plan, visits))
                     best_choice = (new_merch, plan, (add_min, add_min))
 
+            # commit or mark unscheduled with reasons
             if best_choice is None:
+                # If any visit has > daily_capacity duration itself, mark that specific reason
                 for v in visits:
                     if float(v["Duration"]) > float(daily_capacity):
                         unscheduled.append({
                             "Store": v["Store"], "City": v["City"], "Cluster": v["Cluster"],
-                            "Reason": "visit duration > daily_capacity", "Duration": float(v["Duration"]),
+                            "Reason": "visit duration > daily_capacity",
+                            "Duration": float(v["Duration"]),
+                            "Lat": v.get("Lat", np.nan), "Long": v.get("Long", np.nan),
+                        })
+                        reason_totals["visit_gt_daily_capacity"] += 1
+                # Otherwise, use top reason observed across attempts
+                if not any(float(v["Duration"]) > float(daily_capacity) for v in visits):
+                    top_reason = (try_reasons.most_common(1)[0][0] if try_reasons else "no_slot_found")
+                    reason_totals[top_reason] += len(visits)
+                    for v in visits:
+                        unscheduled.append({
+                            "Store": v["Store"], "City": v["City"], "Cluster": v["Cluster"],
+                            "Reason": top_reason,
+                            "Duration": float(v["Duration"]),
                             "Lat": v.get("Lat", np.nan), "Long": v.get("Long", np.nan),
                         })
                 continue
@@ -536,26 +647,27 @@ def schedule_with_constraints(
                 slot = cal[day_label]
                 slot["visits"].append(rec)
                 slot["total"] += v["Duration"] + float(tmin)
-                slot["stores"].add((store, city))
+                slot["stores"].add((v["Store"], v["City"]))
                 if pd.notna(v["Lat"]) and pd.notna(v["Long"]):
                     slot["last_lat"], slot["last_lon"] = float(v["Lat"]), float(v["Long"])
-            store_merch_map[skey] = merch
 
     # ---- flatten to dataframe ----
     all_rows: List[Dict[str, Any]] = []
     for merch, plans in merch_schedules.items():
         for day, info in plans.items():
-            for seq, visit in enumerate(info["visits"], start=1):
+            # reorder within-day to minimize zig-zag
+            _ordered = reorder_day_visits(info["visits"], distance_model=distance_model, road_engine=road_engine, router_url=router_url)
+            for seq, visit in enumerate(_ordered, start=1):
                 rec = visit.copy()
                 rec.update({"Merchandiser": merch, "Day": day, "Seq": seq})
                 all_rows.append(rec)
 
     out = pd.DataFrame(all_rows)
-    return out, pd.DataFrame(unscheduled)
+    return out, pd.DataFrame(unscheduled), reason_totals
 
 
 # =========================
-# Merge underutilized (ENHANCED)
+# Merge underutilized (unchanged)
 # =========================
 
 def merge_underutilized(
@@ -566,37 +678,23 @@ def merge_underutilized(
     distance_model: str,
     threshold: float,
     cross_cluster: bool = False,
-    # enhanced options
     road_engine: str = "none",
     router_url: Optional[str] = None,
     allow_new_days: bool = True,
     avg_speed_kmph: float = 30.0,
     default_travel: Optional[float] = None,
-    distance_scope: str = "all_day",  # "all_day" | "adjacent"
+    distance_scope: str = "all_day",
 ) -> pd.DataFrame:
-    """
-    Merge low-utilization merchs into others while respecting:
-      - daily capacity (minutes)
-      - no duplicate (Store, City) on the same day for a merch
-      - max_km_same_day with either 'all_day' (check vs all) or 'adjacent' (check vs last)
-
-    Enhancements:
-      • allow_new_days=True lets a target merch take work on a day it didn't previously use.
-      • distance checks use OSRM/haversine via dist_km(..., road_engine=..., router_url=...).
-      • capacity check estimates the extra travel minutes caused by this move.
-    """
     if threshold <= 0:
         return schedule_df
 
     df = schedule_df.copy().reset_index(drop=True)
 
-    # Minutes already committed on each row (duration + current travel minutes)
     df["_VisitMin"] = (
         pd.to_numeric(df.get("Duration", 0.0), errors="coerce").fillna(0.0) +
         pd.to_numeric(df.get("ActualTravel", 0.0), errors="coerce").fillna(0.0)
     )
 
-    # Keep the full set of day labels so we can "open" new days when allowed
     all_days = df["Day"].astype(str).drop_duplicates().tolist()
 
     def day_load(merch, day) -> float:
@@ -613,8 +711,8 @@ def merge_underutilized(
         return None, None
 
     def ok_same_day(target_merch, target_day, row) -> bool:
-        # no duplicate store/city on same day
         sel = (df["Merchandiser"] == target_merch) & (df["Day"].astype(str) == str(target_day))
+        # no duplicate (Store, City)
         if ((df.loc[sel, "Store"] == row["Store"]) & (df.loc[sel, "City"] == row["City"])).any():
             return False
 
@@ -630,14 +728,13 @@ def merge_underutilized(
                         if km > max_km_same_day:
                             return False
                 else:
-                    # all_day: check vs all existing stops that day
                     for lat, lon in coords.itertuples(index=False, name=None):
                         km = dist_km(lat, lon, row["Lat"], row["Long"],
                                      model=distance_model, road_engine=road_engine, router_url=router_url)
                         if km > max_km_same_day:
                             return False
 
-        # capacity guard — estimate extra minutes for this placement
+        # capacity guard — estimate extra travel minutes if using adjacent scope
         if default_travel is not None:
             extra_travel_min = float(default_travel)
         else:
@@ -645,11 +742,9 @@ def merge_underutilized(
             if distance_scope == "adjacent":
                 prev_lat, prev_lon = last_latlon_for_day(target_merch, target_day)
                 if prev_lat is not None and prev_lon is not None and pd.notna(row.get("Lat")) and pd.notna(row.get("Long")):
-                    km = dist_km(prev_lat, prev_lon, row["Lat"], row["Long"],
-                                 model=distance_model, road_engine=road_engine, router_url=router_url)
+                    km = dist_km(prev_lat, prev_lon, row["Lat"], row["Long"], model=distance_model, road_engine=road_engine, router_url=router_url)
                     extra_travel_min = (km / float(avg_speed_kmph)) * 60.0
 
-        # minutes to add if we place row on this (merch, day)
         row_minutes = float(pd.to_numeric(row.get("Duration", 0.0), errors="coerce")) + float(extra_travel_min)
         if day_load(target_merch, target_day) + row_minutes > float(daily_capacity):
             return False
@@ -658,19 +753,17 @@ def merge_underutilized(
 
     changed_any = False
 
-    # Split by cluster if required
     def cluster_masks(_df, cross):
         if cross:
             return [("ALL", np.ones(len(_df), dtype=bool))]
         ids = sorted(_df["Cluster"].dropna().unique().tolist())
         return [(cid, _df["Cluster"] == cid) for cid in ids]
 
-    for cluster_id, c_mask in cluster_masks(df, cross_cluster):
+    for _, c_mask in cluster_masks(df, cross_cluster):
         improved = True
         while improved:
             improved = False
 
-            # Current daily totals for utilization
             daily = (
                 df.loc[c_mask]
                 .groupby(["Merchandiser", "Day"], as_index=False)["_VisitMin"]
@@ -680,7 +773,6 @@ def merge_underutilized(
                 continue
 
             util = (daily.groupby("Merchandiser")["DailyMin"].mean() / float(daily_capacity)).sort_values()
-            # order: small/empty merchs first
             order = util.index.tolist()
             order.sort(key=lambda m: (len(df.loc[c_mask & (df["Merchandiser"] == m)]), util.get(m, 1.0)))
 
@@ -700,20 +792,13 @@ def merge_underutilized(
                     placed = False
 
                     for tgt in targets:
-                        if allow_new_days:
-                            cand_days = list(all_days)
-                        else:
-                            cand_days = df.loc[(df["Merchandiser"] == tgt) & c_mask, "Day"].astype(str).drop_duplicates().tolist()
-
-                        # densify: try less-loaded days first
-                        cand_days.sort(key=lambda d: day_load(tgt, d))
+                        cand_days = list(all_days) if allow_new_days else df.loc[(df["Merchandiser"] == tgt) & c_mask, "Day"].astype(str).drop_duplicates().tolist()
+                        cand_days.sort(key=lambda d: day_load(tgt, d))  # densify
 
                         for tgt_day in cand_days:
                             if ok_same_day(tgt, tgt_day, row):
-                                # commit move
                                 df.at[idx, "Merchandiser"] = tgt
                                 df.at[idx, "Day"] = tgt_day
-                                # keep _VisitMin as-is; we re-sequence later, and travel minutes can be recomputed post-merge
                                 placed = True
                                 moved_any = True
                                 changed_any = True
@@ -721,17 +806,14 @@ def merge_underutilized(
                         if placed:
                             break
 
-                # If we emptied a merch entirely, loop again to try more merges
                 if moved_any and df.loc[c_mask & (df["Merchandiser"] == low_merch)].empty:
                     improved = True
 
     if changed_any:
-        # Re-sequence inside each (merch, day)
         df = df.sort_values(["Merchandiser", "Day", "Seq"]).copy()
         df["Seq"] = df.groupby(["Merchandiser", "Day"]).cumcount() + 1
 
     return df.drop(columns=["_VisitMin"], errors="ignore")
-
 
 
 # =========================
@@ -773,13 +855,14 @@ def compute_day_km(
     df["PrevLon"] = df.groupby(["Merchandiser", "Day"])["Long"].shift()
     df["HopKM"] = 0.0
 
-    # fast path: /table batches per day
     if road_engine == "osrm" and router_url and router_mode == "table":
+        # batch per day
         for (m, d), g in df.groupby(["Merchandiser", "Day"]):
             g = g.sort_values("Seq")
             pts = [(row.Lat, row.Long) for _, row in g.iterrows() if pd.notna(row.Lat) and pd.notna(row.Long)]
             hops = _osrm_table_diag_km(pts, router_url)
             idxs = g.index.tolist()
+            # hop i is distance between stop i and i+1, assign to row i+1
             for off, km in enumerate(hops, start=1):
                 if off < len(idxs):
                     df.at[idxs[off], "HopKM"] = km
@@ -796,6 +879,7 @@ def compute_day_km(
     merch_km = day_km.groupby("Merchandiser", as_index=False)["DayKM"].sum().rename(columns={"DayKM": "TotalKM"})
     return df.drop(columns=["PrevLat", "PrevLon"]), day_km, merch_km
 
+
 def compress_days(
     sched_df: pd.DataFrame,
     *,
@@ -805,6 +889,7 @@ def compress_days(
     distance_model: str,
     road_engine: str,
     router_url: Optional[str],
+    min_gap_days: int = 0,
 ) -> pd.DataFrame:
     if sched_df is None or sched_df.empty:
         return sched_df
@@ -815,21 +900,38 @@ def compress_days(
     out_rows = []
 
     for merch, g in df.groupby("Merchandiser"):
-        # reuse the existing set of day labels for this merch
+        # preserve this merch's original day order for index-based gap checks
         day_labels = sorted(g["Day"].unique().tolist())
+        idx_of = {d: i for i, d in enumerate(day_labels)}
+
         bins = {d: [] for d in day_labels}
         loads = {d: 0.0 for d in day_labels}  # minutes per day we pack
         last_latlon = {d: (None, None) for d in day_labels}  # for adjacent scope
+        last_idx_by_store: Dict[Tuple[str, str], int] = {}
 
-        # Try to pack: for each visit, put it on the MOST loaded day that still fits
-        # (this densifies days and frees whole empty days)
+        # seed last_idx_by_store with existing visits in original order
+        for d in day_labels:
+            for _, r in g[g["Day"] == d].sort_values("Seq").iterrows():
+                key = (r.get("Store"), r.get("City"))
+                last_idx_by_store[key] = idx_of[d]
+
         for _, r in g.iterrows():
             visit_minutes = float(pd.to_numeric(r.get("Duration", 0.0), errors="coerce") +
                                   pd.to_numeric(r.get("ActualTravel", 0.0), errors="coerce"))
             r_lat, r_lon = r.get("Lat", np.nan), r.get("Long", np.nan)
+            key = (r.get("Store"), r.get("City"))
 
             placed = False
             for d in sorted(day_labels, key=lambda x: loads[x], reverse=True):
+                # duplicate guard
+                if any((x.get("Store"), x.get("City")) == key for x in bins[d]):
+                    continue
+
+                # gap guard
+                if min_gap_days and key in last_idx_by_store:
+                    if (idx_of[d] - last_idx_by_store[key]) < int(min_gap_days):
+                        continue
+
                 # capacity check
                 if loads[d] + visit_minutes > daily_capacity:
                     continue
@@ -838,14 +940,12 @@ def compress_days(
                 ok = True
                 if max_km_same_day and max_km_same_day > 0 and pd.notna(r_lat) and pd.notna(r_lon):
                     if distance_scope == "all_day":
-                        # must be within radius from every other visit on that day
                         for x in bins[d]:
                             if all(pd.notna([x.get("Lat"), x.get("Long"), r_lat, r_lon])):
                                 if dist_km(x["Lat"], x["Long"], r_lat, r_lon,
                                            model=distance_model, road_engine=road_engine, router_url=router_url) > max_km_same_day:
                                     ok = False; break
                     else:
-                        # adjacent scope: only check vs. last placed stop on that day
                         last = last_latlon[d]
                         if all(v is not None for v in last) and pd.notna(r_lat) and pd.notna(r_lon):
                             if dist_km(last[0], last[1], r_lat, r_lon,
@@ -859,26 +959,30 @@ def compress_days(
                 loads[d] += visit_minutes
                 if pd.notna(r_lat) and pd.notna(r_lon):
                     last_latlon[d] = (float(r_lat), float(r_lon))
+                last_idx_by_store[key] = idx_of[d]
                 placed = True
                 break
 
             if not placed:
-                # fallback: keep its original day
+                # fallback: keep its original day (still enforce duplicate)
                 d = r["Day"]
-                bins[d].append(r.to_dict())
-                loads[d] += visit_minutes
-                if pd.notna(r_lat) and pd.notna(r_lon):
-                    last_latlon[d] = (float(r_lat), float(r_lon))
+                if not any((x.get("Store"), x.get("City")) == key for x in bins[d]):
+                    bins[d].append(r.to_dict())
+                    loads[d] += visit_minutes
+                    if pd.notna(r_lat) and pd.notna(r_lon):
+                        last_latlon[d] = (float(r_lat), float(r_lon))
+                    last_idx_by_store[key] = idx_of[d]
 
         # re-sequence within day and append
         for d in day_labels:
-            for i, rec in enumerate(bins[d], start=1):
+            # minimize zig-zag inside each day (respecting OSRM/haversine based on flags)
+            _tmp = reorder_day_visits(bins[d], distance_model=distance_model, road_engine=road_engine, router_url=router_url)
+            for i, rec in enumerate(_tmp, start=1):
                 rec["Day"] = d
                 rec["Seq"] = i
                 out_rows.append(rec)
 
     packed = pd.DataFrame(out_rows)
-    # ensure we preserve original columns
     for c in cols:
         if c not in packed.columns:
             packed[c] = np.nan
@@ -959,12 +1063,13 @@ def main():
     p.add_argument("--fixed_strict_capacity", action="store_true", help="(Fixed pool only) never exceed daily_capacity; unplaceable ⇒ Unscheduled")
     p.add_argument("--distance_scope", choices=["all_day", "adjacent"], default="all_day")
     p.add_argument("--fast", action="store_true")
-    # NEW: road distance controls
+    # road distance controls
     p.add_argument("--road_engine", choices=["none", "osrm"], default="none", help="Use road-network routing for distances")
     p.add_argument("--router_url", type=str, default="https://router.project-osrm.org", help="OSRM base URL")
-    p.add_argument("--compress_days",action="store_true",help="After initial scheduling, fold each merch's visits into the fewest days possible without breaking capacity/distance rules.")
-    # optional batching mode for day km:
+    p.add_argument("--compress_days", action="store_true", help="After initial scheduling, fold each merch's visits into the fewest days possible without breaking capacity/distance rules.")
     p.add_argument("--router_mode", choices=["route","table"], default="route", help="Use OSRM /table to batch day hops")
+    # NEW: minimum gap in workdays between visits to the same store
+    p.add_argument("--min_gap_days", type=int, default=0, help="Minimum number of workday slots between two visits to the same (Store,City). 0 = disabled")
 
     args = p.parse_args()
     logging.basicConfig(level=logging.INFO if args.verbose else logging.WARNING, format="%(message)s")
@@ -983,7 +1088,7 @@ def main():
 
     df = load_and_prepare_data(args.input, clusters_override=args.clusters, cluster_mode=args.cluster_mode, cluster_radius_km=args.cluster_radius_km, distance_model=args.distance_model, seed=args.seed)
 
-    sched, unsched = schedule_with_constraints(
+    sched, unsched, reason_totals = schedule_with_constraints(
         df,
         weeks=args.weeks,
         workdays=args.workdays,
@@ -1001,9 +1106,9 @@ def main():
         fast=args.fast,
         road_engine=args.road_engine,
         router_url=args.router_url,
+        min_gap_days=args.min_gap_days,
     )
 
-    # NEW: optional day compression
     if args.compress_days and not sched.empty:
         sched = compress_days(
             sched,
@@ -1013,6 +1118,7 @@ def main():
             distance_model=args.distance_model,
             road_engine=args.road_engine,
             router_url=args.router_url,
+            min_gap_days=args.min_gap_days,
         )
 
     before = sched["Merchandiser"].nunique() if not sched.empty else 0
@@ -1024,7 +1130,6 @@ def main():
             distance_model=args.distance_model,
             threshold=args.merge_utilization_threshold,
             cross_cluster=args.merge_cross_cluster,
-            # pass-through for enhanced merge:
             road_engine=args.road_engine,
             router_url=args.router_url,
             allow_new_days=True,
@@ -1045,15 +1150,20 @@ def main():
     print(f"👥 Total merchandisers used: {used_merch}")
     if unsched is not None and not unsched.empty:
         print(f"🧭 Unscheduled visits: {len(unsched)} (see 'Unscheduled' sheet)")
-    
+
+    # Pretty print reason breakdown
+    if reason_totals:
+        print("\n❌ Why visits were dropped (first blocking reason per visit/store attempt):")
+        for k, v in reason_totals.most_common():
+            print(f"   - {k}: {v}")
+
     sched, day_km, merch_km = compute_day_km(sched, distance_model=args.distance_model, road_engine=args.road_engine, router_url=args.router_url, router_mode=args.router_mode)
 
-    # --- B) (Optional) Backfill travel minutes from HopKM using --speed
+    # backfill travel minutes from HopKM using --speed (if default_travel not set)
     if args.default_travel is None or float(args.default_travel) == 0.0:
         if "HopKM" in sched.columns:
             hop = pd.to_numeric(sched["HopKM"], errors="coerce").fillna(0.0)
             sched["ActualTravel"] = (hop / float(args.speed)) * 60.0
-
 
     sched["PerVisit_Minutes"] = pd.to_numeric(sched["Duration"], errors="coerce").fillna(0.0) + pd.to_numeric(sched.get("ActualTravel", 0.0), errors="coerce").fillna(0.0)
 
@@ -1068,7 +1178,6 @@ def main():
     for _, r in workload_summary.sort_values("Merchandiser").iterrows():
         print(f"- {r['Merchandiser']}: avg/day={int(round(r['AvgMinutesPerActiveDay']))} min, avg/week={int(round(r['AvgMinutesPerWeek']))} min")
 
-    
     grand_total_km = float(merch_km["TotalKM"].sum()) if not merch_km.empty else 0.0
     print(f"\n🚗 Total travel distance: {grand_total_km:.1f} km")
 
@@ -1084,6 +1193,10 @@ def main():
     out_cols = ["Cluster", "City", "Store", "Merchandiser", "Day", "Seq", "Duration", "ActualTravel", "PerVisit_Minutes", "Lat", "Long", "HopKM", "OverCapacity"]
     existing = [c for c in out_cols if c in sched.columns]
     sched_sorted = sched.sort_values(["Merchandiser", "Day", "Seq"]) if not sched.empty else sched
+
+    # ensure Unscheduled has Reason column (already added)
+    if unsched is None:
+        unsched = pd.DataFrame(columns=["Store", "City", "Cluster", "Reason", "Duration", "Lat", "Long"])
 
     effort_rows = [
         {"Metric": "Daily Capacity (min)", "Value": args.daily_capacity},
