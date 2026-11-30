@@ -14,7 +14,7 @@ from streamlit_folium import st_folium
 # ======================
 SCRIPT_PATH = os.environ.get("SCHEDULER_SCRIPT", "scheduler.py")  # your updated script
 DEFAULT_OUTPUT_NAME = "schedule_output.xlsx"
-PAGE_TITLE = "Merchandiser Scheduler"
+PAGE_TITLE = "Smart Merchandiser Planner"
 PAGE_ICON = "📅"
 PRIMARY_COLOR = "#1b6ef3"
 
@@ -147,7 +147,7 @@ if st.session_state.get("view") == "map":
     st.write("(Map view content omitted for brevity; unchanged logic for plotting routes and markers.)")
 else:
     st.markdown(
-        '<div class="title"><h1>Merchandiser Scheduler <span class="pill">web UI</span></h1>'
+        '<div class="title"><h1>Smart Merchandiser Planner <span class="pill">web UI</span></h1>'
         '<p class="small-muted">Upload your Excel, configure options, generate the plan — then jump to the Map view.</p></div>',
         unsafe_allow_html=True
     )
