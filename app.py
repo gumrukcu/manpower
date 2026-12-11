@@ -203,15 +203,10 @@ with tab_generate:
                  "or schedule the ones that fit and list only the rest as unscheduled.")
         partial_stores = partial_choice == "Schedule the visits that fit"
 
-        st.divider(); st.subheader("Clustering")
-        cluster_mode = st.selectbox("Cluster mode", options=["kmeans","radius"], index=0)
-        clusters = st.text_input("KMeans k (leave blank for auto)", value="")
-        cluster_radius_km = st.text_input(f"Radius ({dist_label}) for radius mode", value="")
+        st.divider(); st.subheader("Distances")
         distance_model = st.selectbox("Distance model", options=["haversine","geodesic"], index=0,
                                       help="haversine: straight-line distance on a sphere (fast). "
                                            "geodesic: on the Earth's real shape (slightly more precise).")
-
-        st.divider(); st.subheader("Distance scope")
         distance_scope = st.selectbox("Distance scope", options=["all_day","adjacent"], index=0,
                                       help="all_day: every pair of stores on the same day must be within the max distance. "
                                            "adjacent: only consecutive stops must be.")
@@ -273,10 +268,22 @@ with tab_generate:
             value=37.0 if units == "mi" else 60.0, disabled=home_base != "area",
             help="Cities whose centres are within this distance of each other form one area.")
 
-        st.divider(); st.subheader("Advanced")
-        cache_precision = st.slider("Haversine cache precision (decimals)", 0, 7, 5)
-        verbose = st.checkbox("Verbose console logs", value=True)
-        seed = st.number_input("Random seed", min_value=0, max_value=100000, value=42, step=1)
+        st.divider()
+        # Settings most users never need to change: collapsed by default, defaults apply when closed.
+        with st.expander("Advanced settings", expanded=False):
+            st.markdown("**Clustering**")
+            st.caption("Stores are planned cluster by cluster (nearby stores one after another). "
+                       "Clusters only set the planning order; they never decide who serves a store.")
+            cluster_mode = st.selectbox("Cluster mode", options=["kmeans","radius"], index=0)
+            clusters = st.text_input("KMeans k (leave blank for auto)", value="",
+                                     help="Number of clusters. Blank = automatic (√ number of stores).")
+            cluster_radius_km = st.text_input(f"Radius ({dist_label}) for radius mode", value="",
+                                              help="Radius mode: stores within this distance of each other form a cluster. Required in radius mode.")
+            st.markdown("**Technical**")
+            cache_precision = st.slider("Haversine cache precision (decimals)", 0, 7, 5)
+            verbose = st.checkbox("Verbose console logs", value=True)
+            seed = st.number_input("Random seed", min_value=0, max_value=100000, value=42, step=1,
+                                   help="Makes KMeans clustering repeatable: same seed, same clusters.")
 
     st.markdown("### Run\nConfigure options, then click Run.")
     run = st.button("Run Scheduler", type="primary", use_container_width=True, disabled=(uploaded is None))
