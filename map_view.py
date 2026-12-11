@@ -16,6 +16,7 @@ from datetime import datetime, timedelta, time as dtime
 from typing import Dict, List, Optional
 
 import folium
+import numpy as np
 import pandas as pd
 import streamlit as st
 import json
@@ -69,6 +70,13 @@ def load_results(xlsx_bytes: bytes) -> Dict[str, object]:
     hop_col = next((c for c in sched.columns if c in ("HopMiles", "HopKM")), None)
     unit = "mi" if hop_col == "HopMiles" else "km"
     sched["Hop"] = pd.to_numeric(sched[hop_col], errors="coerce").fillna(0.0) if hop_col else 0.0
+    # home-base plans: drive back to the base after the last stop, and each merchandiser's base
+    ret_col = next((c for c in sched.columns if c in ("ReturnMiles", "ReturnKM")), None)
+    sched["Ret"] = pd.to_numeric(sched[ret_col], errors="coerce").fillna(0.0) if ret_col else 0.0
+    sched["ReturnTravel"] = (pd.to_numeric(sched["ReturnTravel"], errors="coerce").fillna(0.0)
+                             if "ReturnTravel" in sched.columns else 0.0)
+    for c in ("BaseLat", "BaseLong"):
+        sched[c] = pd.to_numeric(sched[c], errors="coerce") if c in sched.columns else np.nan
 
     for c in ("Lat", "Long", "Duration", "ActualTravel", "Seq"):
         if c in sched.columns:
@@ -108,17 +116,46 @@ def merch_colors(merchs: List[str]) -> Dict[str, str]:
 def add_times(df: pd.DataFrame, start: dtime) -> pd.DataFrame:
     """Estimated arrival/departure per visit: start of day + travel + time in store, in Seq order."""
     out = df.sort_values(["Merchandiser", "DayOrder", "Seq"]).copy()
-    arr, dep = [], []
+    arr, dep, back = [], [], []
     for _, g in out.groupby(["Merchandiser", "Day"], sort=False):
         t = datetime.combine(datetime.today(), start)
-        for _, r in g.iterrows():
+        n = len(g)
+        for i, (_, r) in enumerate(g.iterrows()):
             t += timedelta(minutes=float(r.get("ActualTravel") or 0.0))
             arr.append(t.strftime("%H:%M"))
             t += timedelta(minutes=float(r.get("Duration") or 0.0))
             dep.append(t.strftime("%H:%M"))
+            has_base = pd.notna(r.get("BaseLat")) and pd.notna(r.get("BaseLong"))
+            if i == n - 1 and has_base:     # home-base plans: time back at the base
+                back.append((t + timedelta(minutes=float(r.get("ReturnTravel") or 0.0))).strftime("%H:%M"))
+            else:
+                back.append("")
     out["Arrive"] = arr
     out["Leave"] = dep
+    out["BackAtBase"] = back
     return out
+
+
+def _home_icon(color: str) -> folium.DivIcon:
+    html = (f'<div style="background:#fff;border:3px solid {color};border-radius:50%;width:32px;height:32px;'
+            f'line-height:26px;text-align:center;font-size:17px;box-shadow:0 1px 5px rgba(0,0,0,.4);">🏠</div>')
+    return folium.DivIcon(html=html, icon_size=(32, 32), icon_anchor=(16, 16))
+
+
+def _bases(df: pd.DataFrame) -> pd.DataFrame:
+    """One row per merchandiser with a home base: Merchandiser, BaseLat, BaseLong, Area."""
+    if "BaseLat" not in df.columns or df["BaseLat"].isna().all():
+        return pd.DataFrame(columns=["Merchandiser", "BaseLat", "BaseLong"])
+    cols = ["Merchandiser", "BaseLat", "BaseLong"] + (["Area"] if "Area" in df.columns else [])
+    return df.dropna(subset=["BaseLat", "BaseLong"])[cols].drop_duplicates(subset=["Merchandiser"])
+
+
+def _add_home_markers(df: pd.DataFrame, colors: Dict[str, str], layers: Dict[str, folium.FeatureGroup]) -> None:
+    for r in _bases(df).itertuples(index=False):
+        area = getattr(r, "Area", "")
+        tip = f"🏠 Home base of {r.Merchandiser}" + (f" · {area} area" if area else "")
+        folium.Marker([r.BaseLat, r.BaseLong], icon=_home_icon(colors.get(r.Merchandiser, "#2563eb")),
+                      tooltip=tip, z_index_offset=1000).add_to(layers[r.Merchandiser])
 
 
 # ======================
@@ -181,15 +218,36 @@ def _popup(rows: List[str]) -> folium.Popup:
     return folium.Popup(f'<div style="font:13px system-ui,sans-serif;min-width:190px">{body}</div>', max_width=300)
 
 
+def _with_bases(pts: pd.DataFrame) -> pd.DataFrame:
+    b = _bases(pts).rename(columns={"BaseLat": "Lat", "BaseLong": "Long"})[["Lat", "Long"]]
+    return pd.concat([pts[["Lat", "Long"]], b], ignore_index=True)
+
+
 def build_route_map(df: pd.DataFrame, colors: Dict[str, str], unit: str, tile_name: str, show_lines: bool) -> folium.Map:
     pts = df.dropna(subset=["Lat", "Long"])
-    fmap = _base_map(pts, tile_name)
+    fmap = _base_map(_with_bases(pts), tile_name)
+    layers: Dict[str, folium.FeatureGroup] = {}
     for merch in sorted(pts["Merchandiser"].unique(), key=merch_sort_key):
         color = colors[merch]
         g = pts[pts["Merchandiser"] == merch].sort_values(["DayOrder", "Seq"])
         layer = folium.FeatureGroup(name=f'<span style="color:{color}">●</span> {merch}', show=True)
+        layers[merch] = layer
         for _, day_g in g.groupby("Day", sort=False):
             rows = list(day_g.itertuples(index=False))
+            first, last = rows[0], rows[-1]
+            if show_lines and pd.notna(first.BaseLat) and pd.notna(first.BaseLong):
+                # home-base plans: dashed lines from the base to the first stop and back from the last stop
+                out_tip = (f'<b style="color:{color}">{merch}</b> · {first.Day}<br>🏠 Home → Stop {int(first.Seq)} '
+                           f'({first.Store})<br>{first.Hop:.1f} {unit} · {first.ActualTravel:.0f} min · arrive {first.Arrive}')
+                back_tip = (f'<b style="color:{color}">{merch}</b> · {last.Day}<br>Stop {int(last.Seq)} ({last.Store}) → 🏠 Home'
+                            f'<br>{last.Ret:.1f} {unit} · {last.ReturnTravel:.0f} min · back {last.BackAtBase}')
+                for a, b, tip in (((first.BaseLat, first.BaseLong), (first.Lat, first.Long), out_tip),
+                                  ((last.Lat, last.Long), (last.BaseLat, last.BaseLong), back_tip)):
+                    seg = folium.PolyLine([list(a), list(b)], color=color, weight=3, opacity=0.7, dash_array="8 8",
+                                          tooltip=folium.Tooltip(tip, sticky=True))
+                    seg.add_to(layer)
+                    PolyLineTextPath(seg, "►", center=True, offset=5,
+                                     attributes={"fill": color, "font-size": "13", "font-weight": "bold"}).add_to(layer)
             if show_lines:
                 # One segment per leg (stop i -> stop i+1) with a direction arrow and a from/to tooltip.
                 for a, b in zip(rows, rows[1:]):
@@ -213,14 +271,16 @@ def build_route_map(df: pd.DataFrame, colors: Dict[str, str], unit: str, tile_na
                 ])
                 folium.Marker([r["Lat"], r["Long"]], icon=_numbered_icon(int(r["Seq"]), color),
                               popup=popup, tooltip=f'#{int(r["Seq"])} {r["Store"]} · {r["Arrive"]}').add_to(layer)
-        layer.add_to(fmap)
+    _add_home_markers(pts, colors, layers)
+    for merch in layers:
+        layers[merch].add_to(fmap)
     folium.LayerControl(collapsed=True).add_to(fmap)
     return fmap
 
 
 def build_coverage_map(df: pd.DataFrame, colors: Dict[str, str], tile_name: str) -> folium.Map:
     pts = df.dropna(subset=["Lat", "Long"])
-    fmap = _base_map(pts, tile_name)
+    fmap = _base_map(_with_bases(pts), tile_name)
     stores = (pts.groupby(["Store", "City"], as_index=False)
               .agg(Lat=("Lat", "first"), Long=("Long", "first"),
                    Merchandiser=("Merchandiser", lambda s: s.value_counts().idxmax()),
@@ -246,6 +306,11 @@ def build_coverage_map(df: pd.DataFrame, colors: Dict[str, str], tile_name: str)
         folium.CircleMarker([r["Lat"], r["Long"]], radius=radius, color="#ffffff", weight=2,
                             fill=True, fill_color=color, fill_opacity=0.85, popup=popup,
                             tooltip=f'{r["Store"]} · {int(r["Visits"])} visits').add_to(layers[merch])
+    for m in _bases(pts)["Merchandiser"]:
+        if m not in layers:
+            c = colors.get(m, "#2563eb")
+            layers[m] = folium.FeatureGroup(name=f'<span style="color:{c}">●</span> {m}', show=True)
+    _add_home_markers(pts, colors, layers)
     for merch in sorted(layers, key=merch_sort_key):
         layers[merch].add_to(fmap)
     folium.LayerControl(collapsed=True).add_to(fmap)
@@ -337,7 +402,8 @@ def render_map_tab(xlsx_bytes: Optional[bytes]):
     k[0].metric("Visits", f"{len(df):,}")
     k[1].metric("Stores", f"{df[['Store', 'City']].drop_duplicates().shape[0]:,}")
     k[2].metric("Merchandisers", f"{df['Merchandiser'].nunique():,}")
-    k[3].metric("Travel distance", f"{df['Hop'].sum():,.1f} {unit}")
+    k[3].metric("Travel distance", f"{(df['Hop'] + df['Ret']).sum():,.1f} {unit}",
+                help="Includes the drive from and back to the home base when the plan uses home bases.")
     k[4].metric("Avg. day utilization", f"{util:.0f}%" if util is not None else "–")
     st.markdown("</div>", unsafe_allow_html=True)
 
@@ -371,15 +437,24 @@ def render_map_tab(xlsx_bytes: Optional[bytes]):
     merch_rank = {m: i for i, m in enumerate(all_merchs)}
     table = df.assign(_m=df["Merchandiser"].map(merch_rank)).sort_values(["DayOrder", "_m", "Seq"])
     cols = ["Day", "Merchandiser", "Seq", "Store", "City", "Arrive", "Leave", "Duration", "ActualTravel", "Hop"]
+    has_home = bool(table["BackAtBase"].astype(str).str.len().gt(0).any()) if "BackAtBase" in table.columns else False
+    if has_home:  # home-base plans: drive back after the last stop of each day
+        cols += ["Ret", "BackAtBase"]
     table = table[[c for c in cols if c in table.columns]].rename(columns={
-        "Seq": "Stop", "Duration": "In store (min)", "ActualTravel": "Travel (min)", "Hop": f"Distance ({unit})"})
+        "Seq": "Stop", "Duration": "In store (min)", "ActualTravel": "Travel (min)", "Hop": f"Distance ({unit})",
+        "Ret": f"Drive home ({unit})", "BackAtBase": "Back at base"})
+    if has_home:
+        table[f"Drive home ({unit})"] = table[f"Drive home ({unit})"].where(table["Back at base"] != "", None)
     st.dataframe(
         table, hide_index=True, use_container_width=True, height=min(420, 38 + 35 * len(table)),
         column_config={
             "Travel (min)": st.column_config.NumberColumn(format="%.0f"),
             f"Distance ({unit})": st.column_config.NumberColumn(format="%.1f"),
+            f"Drive home ({unit})": st.column_config.NumberColumn(format="%.1f"),
             "In store (min)": st.column_config.NumberColumn(format="%.0f"),
         },
     )
+    if has_home:
+        st.caption("The first stop's travel is the drive from the home base. 'Back at base' is when the day ends.")
     st.download_button("⬇️ Download this view (CSV)", table.to_csv(index=False).encode("utf-8"),
                        file_name="itinerary_filtered.csv", mime="text/csv")

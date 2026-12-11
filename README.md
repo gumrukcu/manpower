@@ -9,63 +9,71 @@ You upload your store data, choose your scheduling preferences, and the app outp
 ---
 
 ## 1. Input Data
-You’ll need an Excel file with at least the following columns:
+You need an Excel file with these columns (names must match exactly):
 
 | Column Name | Description |
 |-------------|-------------|
-| **City** | Name of the city where the store is located |
-| **Store Name** | The store’s name |
-| **Lat** | Store latitude (decimal degrees) |
-| **Long** | Store longitude (decimal degrees) |
-| **Estimated Duration In a store** | Time spent in store (minutes) |
-| **Estimated Travel Time** *(optional)* | Fixed travel time if not calculating from distances |
-| **Frequency per week** | Number of visits required per week |
-| **Cluster** *(optional)* | Predefined cluster IDs if you don’t want the app to calculate them |
+| **City** | City of the store |
+| **Store Name** | The store's name. *City + Store Name* identifies a store (see the rules below) |
+| **Estimated Duration In a store** | Minutes spent in the store per visit |
+| **Frequency** | Visits per week, or per month with *Frequency Period* = month |
+| **Lat**, **Long** *(optional)* | Store coordinates (decimal degrees). Strongly recommended |
+| **Frequency Period** *(optional)* | `week` or `month` per row; otherwise the sidebar's *Default frequency period* is used |
+| **Cluster** *(optional)* | Your own cluster/region numbers; if present, the app doesn't calculate clusters |
 
-💡 **Tip:** If `Lat` and `Long` are missing, the system will group them by city.
+💡 Stores without Lat/Long are put in the cluster of their city, their travel counts as 0, and with a max same-day distance they can't share a day with other stores. Rows with no duration or no frequency are skipped and listed in the **Skipped_Rows** sheet.
 
 ---
 
 ## 2. Main Settings
-When you start the scheduler, you can adjust the following:
 
 | Setting | Description |
 |---------|-------------|
-| **Distance Unit** | Kilometers or Miles (`--units km\|mi`). Speed, max same-day distance and cluster radius are entered in this unit, and the output reports distances in it (`HopMiles`, `DailyMiles`, `Weekly_Miles` when Miles is selected). Calculations run in km internally. |
-| **Weeks** | Number of weeks to plan for |
-| **Workdays** | Number of working days per week (1–7) |
-| **Daily Capacity** | Total available working minutes per merchandiser per day |
-| **Average Speed (km/h)** | Used for calculating travel time from distances |
-| **Default Travel Minutes** | Fixed travel time for each hop (overrides calculated travel time) |
-| **Max KM Same Day** | Maximum allowed distance between any two stops in the same day |
-| **Strict Same Merchandiser** | If on, the same store will always be visited by the same merchandiser |
-| **Cluster Mode** | How to group stores:  |
-| | - **KMeans** = Group by similar location automatically  |
-| | - **Radius** = Group by maximum distance between stores |
-| **KMeans k** | If using KMeans, number of clusters. Leave blank for automatic calculation |
-| **Cluster Radius KM** | If using Radius mode, maximum distance in km between stores in a cluster |
-| **Distance Model** | How distances are measured:  |
-| | - **Haversine** = More accurate on Earth’s curve  |
-| | - **Euclidean** = Straight-line “as the crow flies” |
-| **Frequency is Total** | Treat the frequency column as total visits instead of weekly |
-| **Merge Utilization Threshold** | Merge merchandisers with less daily work than this percentage |
-| **Merge Across Clusters** | Allow merging of merchandisers even if they work in different clusters |
-| **Verbose Mode** | Show detailed scheduling logs |
+| **Distance Unit** | Kilometers or Miles (`--units km\|mi`). Speed, max same-day distance, cluster radius and area size are entered in this unit, and the output reports distances in it (`HopMiles`, `DailyMiles`, `Weekly_Miles` when Miles is selected). Calculations run in km internally. |
+| **Weeks / Workdays** | Number of weeks to plan, and working days per week (1–7) |
+| **Daily Capacity** | Working minutes per merchandiser per day (visits + travel, incl. home trips). Never exceeded |
+| **Avg speed** | Travel time = distance ÷ this speed |
+| **Fixed travel minutes per hop** | Optional: use a fixed travel time per stop instead of distance ÷ speed |
+| **Max distance between same-day visits** | Stores on the same day of one merchandiser must be within this distance (see *Distance scope*) |
+| **Keep each store with one merchandiser** | On (default): all visits to a store are done by the same merchandiser. Off (`--split_stores`): visits may be shared |
+| **If a store's visits don't all fit** | *Skip the whole store* (default) or *Schedule the visits that fit* (`--partial_stores`) |
+| **Cluster mode / KMeans k / Radius** | How stores are grouped into clusters (the order in which they're planned). KMeans k blank = √(number of stores) |
+| **Distance model** | *haversine* (sphere, fast) or *geodesic* (Earth's real shape). Both are straight-line distances |
+| **Distance scope** | *all_day*: every pair of same-day stores within the max distance; *adjacent*: only consecutive stops |
+| **Default frequency period / Weeks per month** | Whether *Frequency* is per week or per month, and how many weeks a month has (4.345) |
+| **Fixed merch pool** | Optional: plan with exactly N merchandisers (or given names); what doesn't fit is unscheduled |
+| **Road engine** | *none* (straight-line) or *osrm* (road distances from an OSRM server) |
+| **Home base / Area size** | See *Home base (areas)* below |
+| **Advanced** | Haversine cache precision, verbose logs, random seed (used by KMeans) |
 
 > **Hidden in the web UI for now:** *Compress days*, *Merge underutilized* and *Minimum gap between same-store visits* have known bugs (they can exceed daily capacity, break weekly frequency or drop visits). The web app hides them and runs with them off. To show them, start the app with `SHOW_EXPERIMENTAL=1`. The CLI flags still exist.
 
 ---
 
 ## 3. How Scheduling Works
-1. **Load Data** → Reads your Excel file and prepares store details.
-2. **Cluster Stores** → Groups stores into geographical clusters.
-3. **Assign Merchandisers** → Allocates visits to merchandisers based on capacity and constraints.
-4. **Optimize** → Merges underutilized merchandisers if desired.
-5. **Output** → Creates an Excel file with:
-   - **Schedule**: All store visits, ordered by merchandiser, day, and sequence
-   - **Summary**: Workload per day and utilization
-   - **DailyKM**: Travel distance per day
-   - **Weekly_KM**: Total travel distance per merchandiser per week
+1. **Load data:** reads the Excel and reports skipped rows, duplicate store names and stores without GPS.
+2. **Clusters / areas:** groups stores into clusters (and areas, with home bases).
+3. **Visits to plan:** works out how many visits each store needs in each week.
+4. **Assign:** places each store's visits on a merchandiser's days, respecting all limits; hires a new merchandiser when nobody can take them (unless the pool is fixed).
+5. **Route:** orders each day's stops to keep driving short.
+6. **Output:** writes the Excel and the summary.
+
+### Rules the planner always applies
+These are built in (no setting), so you know exactly what the planner does:
+
+1. **Daily capacity is never exceeded.** Visit minutes + travel (incl. home trips) stay within *Daily Capacity* for every merchandiser-day.
+2. **A store is never visited twice on the same day.**
+3. **Visits stay in their week and are spread out.** A store with *n* visits in a week gets them on different days of that week, at least ⌊workdays ÷ n⌋ days apart. For example, 2×/week on 5 days means at least 2 days apart (Mon/Wed, Tue/Thu …). More visits per week than workdays can't all fit: the extra ones are unscheduled with reason *more visits per week than workdays*.
+4. **Weekly frequency is split evenly over the weeks; monthly frequency is spread over the weeks.** Monthly visits = round(frequency × weeks ÷ weeks per month). This can round to 0 for short plans, and the log says so.
+5. **Each store starts on its own weekday.** The first preferred weekday comes from the store's name, so stores don't all pile onto Monday.
+6. **Fill busy days first.** Within a visit's allowed days, the planner prefers days the merchandiser already works, to keep days full and the team small.
+7. **Choosing a merchandiser:** the one who can take the most of the store's visits, then the one who adds the fewest minutes, then the one whose busiest day stays lightest. If nobody can take them all, a new merchandiser is opened (not with a fixed pool).
+8. **Planning order:** stores are planned cluster by cluster, and within a cluster in the order of the Excel rows. Changing the row order can change the plan.
+9. **A store is City + Store Name.** Two rows with the same name in the same city are planned as one store: their visits add up, and the log warns about it.
+10. **Unscheduled visits always have a reason**, shown in the *Unscheduled* sheet and in the app. Examples: no capacity left, too far from the day's other stops, visit longer than a workday, more visits per week than workdays.
+11. **Route order:** each day starts with the stop nearest the home base (or the day's centre). It then goes to the nearest next stop, followed by one improvement pass. If that order would be longer than the order the visits were planned in, the planned order is kept. The route is good, but not guaranteed to be the shortest possible.
+12. **Travel time = distance ÷ Avg speed** (or the fixed minutes per hop). Without home bases the first stop of the day has 0 travel.
+13. **Home bases** (when on): each area's base is its most central store. A store too far for a day trip from there gets a merchandiser based at that store.
 
 ---
 
@@ -91,6 +99,20 @@ The output Excel file contains 4 sheets:
 
 ---
 
+## Home base (areas)
+**Merchandiser home base → Auto per area** (the default in the web app; `--home_base area` in the CLI) makes travel realistic:
+- **Areas:** cities whose centres are within the **Area size** (default 60 km / 37 mi; `--area_km`) are grouped into one area, e.g. Gaziantep + Kilis.
+- **One area per merchandiser:** a merchandiser only serves stores in their own area. Merchandisers are named after the area: `Gaziantep-1`, `Gaziantep-2`, …
+- **Home base:** each area's base is its most central store, so it's a real, reachable place. Every day starts and ends there.
+- **Home trips count:** the drive from the base to the first store and the drive back after the last store are part of the day's travel time and distance. They're included in the capacity check, utilization and km totals.
+- **Far-away stores:** if a store is too far for any merchandiser in its area to reach and come back within a day, a new merchandiser is based at that store (e.g. in Anamur, 170 km from Mersin). The log names these.
+- **Output:** the Schedule sheet gets `Area`, `ReturnTravel`, `ReturnKM`/`ReturnMiles`, `BaseLat` and `BaseLong`. The first stop's `HopKM` and `ActualTravel` are the drive from the base. On the map, bases show as 🏠 and home trips as dashed lines. The itinerary shows **Drive home** and **Back at base**.
+
+Choose **None** to plan as before: days start at the first store and end at the last one.
+Home bases are not used together with a fixed merchandiser pool (`--merch_count` / `--merch_names`).
+
+---
+
 ## Map view (web app)
 After you run the scheduler, open the **🗺️ Map** tab. You can also load a schedule Excel you generated earlier with **Load a schedule file**.
 
@@ -107,7 +129,9 @@ The map needs internet access in the browser (map tiles and the Leaflet library 
 
 ## 5. Example Run
 ```bash
-python3 scheduler.py     --input "Coverage_Max.xlsx"     --output "Schedule.xlsx"     --weeks 1     --workdays 6     --daily_capacity 480     --cluster_mode radius     --cluster_radius_km 100     --distance_model haversine     --max_km_same_day 100     --merge_utilization_threshold 0.3     --merge_cross_cluster     --verbose
+python3 scheduler.py --input "Stores.xlsx" --output "Schedule.xlsx" \
+    --weeks 4 --workdays 5 --daily_capacity 480 --speed 30 \
+    --max_km_same_day 50 --home_base area --area_km 60 --verbose
 ```
 
 ---
@@ -116,8 +140,8 @@ python3 scheduler.py     --input "Coverage_Max.xlsx"     --output "Schedule.xlsx
 - Always provide accurate **Lat/Long** for better distance calculations.
 - Set **daily capacity** to match real working hours (e.g., 480 minutes for 8 hours).
 - If your regions are far apart, use **cluster_mode radius** with a sensible `cluster_radius_km`.
-- Use **merge_utilization_threshold** to avoid part-time merchandisers unless needed.
-- Use **strict_same_merch** if you want consistent store-merchandiser relationships.
+- Use **Home base → Auto per area** so travel from home counts and merchandisers stay in one area.
+- Use **Road engine → osrm** for real road distances.
 
 ---
 

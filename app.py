@@ -71,8 +71,10 @@ def build_cli_args(params: dict):
     if params["default_travel_set"]:
         add_flag("--default_travel", params["default_travel"])
     add_flag("--max_km_same_day", params["max_km_same_day"])
-    if params["strict_same_merch"]:
-        args.append("--strict_same_merch")
+    if not params.get("keep_store_together", True):
+        args.append("--split_stores")        # a store's visits may go to different merchandisers
+    if params.get("partial_stores", False):
+        args.append("--partial_stores")      # schedule the visits that fit instead of skipping the store
     if params["clusters"]:
         add_flag("--clusters", params["clusters"])
     add_flag("--cluster_mode", params["cluster_mode"])
@@ -80,11 +82,9 @@ def build_cli_args(params: dict):
         add_flag("--cluster_radius_km", params["cluster_radius_km"])
     add_flag("--distance_model", params["distance_model"])
 
-    # NEW: distance scope + min-gap + fast heuristic
+    # distance scope + min-gap
     add_flag("--distance_scope", params["distance_scope"])  # all_day | adjacent
-    add_flag("--min_gap_days", params["min_gap_days"])       # ✅ new in scheduler
-    if params.get("fast", False):
-        args.append("--fast")
+    add_flag("--min_gap_days", params["min_gap_days"])
 
     # Frequency controls
     add_flag("--frequency_period", params["frequency_period"])  # week | month
@@ -95,8 +95,6 @@ def build_cli_args(params: dict):
         add_flag("--merch_count", params["merch_count"])
     elif params["merch_mode"] == "names" and params["merch_names"]:
         add_flag("--merch_names", params["merch_names"])
-    if params.get("fixed_strict_capacity", False):
-        args.append("--fixed_strict_capacity")
 
     # Merge & misc
     add_flag("--merge_utilization_threshold", params["merge_utilization_threshold"])
@@ -105,6 +103,9 @@ def build_cli_args(params: dict):
 
     # NEW: Road distance (land) options
     add_flag("--road_engine", params["road_engine"])  # none | osrm
+    add_flag("--home_base", params.get("home_base", "none"))  # none | area
+    if params.get("home_base") == "area":
+        add_flag("--area_km", params.get("area_km"))
     if params["road_engine"] != "none":
         add_flag("--router_url", params["router_url"])  # only when using OSRM
 
@@ -185,22 +186,35 @@ with tab_generate:
 
         max_km_same_day = st.number_input(f"Max distance between same-day visits ({dist_label})", min_value=0.0, max_value=1000.0,
                                           value=30.0 if units == "mi" else 50.0)
-        strict_same_merch = st.checkbox("Strict same merch per store", value=False)
 
         # Hidden by default: drops visits (see SHOW_EXPERIMENTAL)
         min_gap_days = 0
         if SHOW_EXPERIMENTAL:
             min_gap_days = st.number_input("Minimum gap between same-store visits (workdays)", min_value=0, max_value=60, value=0)
 
+        st.divider(); st.subheader("Store rules")
+        keep_store_together = st.checkbox(
+            "Keep each store with one merchandiser", value=True,
+            help="On: all visits to a store are done by the same merchandiser. "
+                 "Off: a store's visits may be shared between merchandisers.")
+        partial_choice = st.selectbox(
+            "If a store's visits don't all fit", ["Skip the whole store", "Schedule the visits that fit"], index=0,
+            help="When not all of a store's visits can be placed: either leave all of them unscheduled, "
+                 "or schedule the ones that fit and list only the rest as unscheduled.")
+        partial_stores = partial_choice == "Schedule the visits that fit"
+
         st.divider(); st.subheader("Clustering")
         cluster_mode = st.selectbox("Cluster mode", options=["kmeans","radius"], index=0)
         clusters = st.text_input("KMeans k (leave blank for auto)", value="")
         cluster_radius_km = st.text_input(f"Radius ({dist_label}) for radius mode", value="")
-        distance_model = st.selectbox("Distance model", options=["haversine","geodesic","euclidean"], index=0)
+        distance_model = st.selectbox("Distance model", options=["haversine","geodesic"], index=0,
+                                      help="haversine: straight-line distance on a sphere (fast). "
+                                           "geodesic: on the Earth's real shape (slightly more precise).")
 
-        st.divider(); st.subheader("Distance scope & heuristics")
-        distance_scope = st.selectbox("Distance scope", options=["all_day","adjacent"], index=0, help="Whether to consider all hops in a day or only adjacent hops for the daily KM cap.")
-        fast = st.checkbox("Enable fast heuristic", value=False)
+        st.divider(); st.subheader("Distance scope")
+        distance_scope = st.selectbox("Distance scope", options=["all_day","adjacent"], index=0,
+                                      help="all_day: every pair of stores on the same day must be within the max distance. "
+                                           "adjacent: only consecutive stops must be.")
 
         st.divider(); st.subheader("Frequency")
         frequency_period = st.selectbox("Default frequency period", options=["week","month"], index=0)
@@ -225,9 +239,6 @@ with tab_generate:
                 names = [s.strip() for s in (merch_names_text or "").replace("\n", ",").split(",") if s.strip()]
                 merch_names = ",".join(names) if names else ""
                 merch_mode = "names"
-            fixed_strict_capacity = st.checkbox("Never exceed daily capacity (skip extra visits)", value=False)
-        else:
-            fixed_strict_capacity = False
 
         # Hidden by default: can exceed capacity / break weekly frequency (see SHOW_EXPERIMENTAL)
         compress_days = False
@@ -248,6 +259,19 @@ with tab_generate:
         st.divider(); st.subheader("Road distances & routing")
         road_engine = st.selectbox("Road engine", options=["none","osrm"], index=0)
         router_url = st.text_input("OSRM base URL", value="https://router.project-osrm.org")
+
+        st.divider(); st.subheader("Home base")
+        home_choice = st.selectbox(
+            "Merchandiser home base", options=["Auto per area", "None"], index=0,
+            help="Auto per area: nearby cities are grouped into areas; every merchandiser works in one area and "
+                 "starts and ends the day at its base (the area's most central store), and the drive from and back "
+                 "to the base counts as travel. A store too far for a daily trip gets a merchandiser based there. "
+                 "None: days start at the first store and end at the last one (no home trips).")
+        home_base = "area" if home_choice == "Auto per area" else "none"
+        area_km = st.number_input(
+            f"Area size: group cities within ({dist_label})", min_value=1.0, max_value=1000.0,
+            value=37.0 if units == "mi" else 60.0, disabled=home_base != "area",
+            help="Cities whose centres are within this distance of each other form one area.")
 
         st.divider(); st.subheader("Advanced")
         cache_precision = st.slider("Haversine cache precision (decimals)", 0, 7, 5)
@@ -270,19 +294,20 @@ with tab_generate:
                 input_path=in_path, output_path=out_path, units=units,
                 weeks=weeks, workdays=workdays, daily_capacity=daily_capacity,
                 speed=speed, default_travel_set=default_travel_set, default_travel=default_travel,
-                max_km_same_day=max_km_same_day, strict_same_merch=strict_same_merch,
+                max_km_same_day=max_km_same_day,
+                keep_store_together=keep_store_together, partial_stores=partial_stores,
                 clusters=clusters.strip(), cluster_mode=cluster_mode, cluster_radius_km=cluster_radius_km.strip(),
-                distance_model=distance_model, distance_scope=distance_scope, fast=fast,
+                distance_model=distance_model, distance_scope=distance_scope,
                 frequency_period=frequency_period, month_weeks=month_weeks,
                 # Fixed merch pool
                 merch_mode=merch_mode, merch_count=merch_count, merch_names=merch_names,
-                fixed_strict_capacity=fixed_strict_capacity,
                 # ✅ New
                 min_gap_days=min_gap_days, seed=seed,
                 # Merge & misc
                 merge_utilization_threshold=merge_utilization_threshold, merge_cross_cluster=merge_cross_cluster,
                 # Road distance
                 road_engine=road_engine, router_url=router_url,
+                home_base=home_base, area_km=area_km,
                 cache_precision=cache_precision, verbose=verbose,
                 compress_days=compress_days,
             )
