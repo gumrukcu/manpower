@@ -63,7 +63,12 @@ These are built in (no setting), so you know exactly what the planner does:
 
 1. **Daily capacity is never exceeded.** Visit minutes + travel (incl. home trips) stay within *Daily Capacity* for every merchandiser-day.
 2. **A store is never visited twice on the same day.**
-3. **Visits stay in their week and are spread out.** A store with *n* visits in a week gets them on different days of that week, at least ⌊workdays ÷ n⌋ days apart. For example, 2×/week on 5 days means at least 2 days apart (Mon/Wed, Tue/Thu …). More visits per week than workdays can't all fit: the extra ones are unscheduled with reason *more visits per week than workdays*.
+3. **Visits stay in their week, on the same weekdays every week, spread evenly over the whole plan.** A store with *n* visits a week keeps the same weekdays every week. Those weekdays are chosen so the gaps between consecutive visits are as even as possible, *counting across the weekend into the next week*. With 5 workdays:
+   - 2×/week: 2–3 workdays apart, i.e. Mon/Wed, Mon/Thu, Tue/Thu, Tue/Fri or Wed/Fri. **Never Mon/Fri**, because Fri → next Mon would be only 1 day.
+   - 3×/week: e.g. Mon/Wed/Fri.
+   - 1×/week: the same weekday every week.
+
+   If a store's weekly count varies (e.g. Frequency 1.5) or it's monthly, visits in the same week are at least ⌊workdays ÷ n⌋ days apart. More visits per week than workdays can't all fit: the extra ones are unscheduled with reason *more visits per week than workdays*.
 4. **Weekly frequency is split evenly over the weeks; monthly frequency is spread over the weeks.** Monthly visits = round(frequency × weeks ÷ weeks per month). This can round to 0 for short plans, and the log says so.
 5. **Each store starts on its own weekday.** The first preferred weekday comes from the store's name, so stores don't all pile onto Monday.
 6. **Fill busy days first.** Within a visit's allowed days, the planner prefers days the merchandiser already works, to keep days full and the team small.
