@@ -17,6 +17,9 @@ DEFAULT_OUTPUT_NAME = "schedule_output.xlsx"
 PAGE_TITLE = "Smart Merchandiser Planner"
 PAGE_ICON = "📅"
 PRIMARY_COLOR = "#1b6ef3"
+# Options with known bugs (compress days, merge underutilized, min gap) are hidden
+# unless SHOW_EXPERIMENTAL=1 is set. Hidden options run with their safe defaults.
+SHOW_EXPERIMENTAL = os.environ.get("SHOW_EXPERIMENTAL", "0") == "1"
 
 CSS = """
 <style>
@@ -53,6 +56,7 @@ def build_cli_args(params: dict):
         elif value not in (None, ""):
             args.extend([name, str(value)])
 
+    add_flag("--units", params["units"])  # km | mi — distances/speed below are in this unit
     add_flag("--weeks", params["weeks"])
     add_flag("--workdays", params["workdays"])
     add_flag("--daily_capacity", params["daily_capacity"])
@@ -162,26 +166,34 @@ else:
 
     with st.sidebar:
         st.header("Parameters")
+        unit_choice = st.radio("Distance unit", options=["Kilometers", "Miles"], horizontal=True)
+        units = "mi" if unit_choice == "Miles" else "km"
+        dist_label = "mi" if units == "mi" else "km"
+        speed_label = "mph" if units == "mi" else "km/h"
         weeks = st.number_input("Weeks to schedule", min_value=1, max_value=52, value=4)
         workdays = st.number_input("Workdays per week", min_value=1, max_value=7, value=5)
         daily_capacity = st.number_input("Daily capacity (minutes)", min_value=60, max_value=1440, value=480)
-        speed = st.number_input("Avg speed (km/h)", min_value=1.0, max_value=200.0, value=30.0)
+        speed = st.number_input(f"Avg speed ({speed_label})", min_value=1.0, max_value=200.0,
+                                value=20.0 if units == "mi" else 30.0)
 
         default_travel_set = st.toggle("Use fixed travel minutes per hop?", value=False)
         default_travel = None
         if default_travel_set:
             default_travel = st.number_input("Fixed travel minutes per hop", min_value=0.0, max_value=300.0, value=0.0)
 
-        max_km_same_day = st.number_input("Max distance between same-day visits (km)", min_value=0.0, max_value=1000.0, value=50.0)
+        max_km_same_day = st.number_input(f"Max distance between same-day visits ({dist_label})", min_value=0.0, max_value=1000.0,
+                                          value=30.0 if units == "mi" else 50.0)
         strict_same_merch = st.checkbox("Strict same merch per store", value=False)
 
-        # ✅ New in scheduler: enforce spacing between same-store visits
-        min_gap_days = st.number_input("Minimum gap between same-store visits (workdays)", min_value=0, max_value=60, value=0)
+        # Hidden by default: drops visits (see SHOW_EXPERIMENTAL)
+        min_gap_days = 0
+        if SHOW_EXPERIMENTAL:
+            min_gap_days = st.number_input("Minimum gap between same-store visits (workdays)", min_value=0, max_value=60, value=0)
 
         st.divider(); st.subheader("Clustering")
         cluster_mode = st.selectbox("Cluster mode", options=["kmeans","radius"], index=0)
         clusters = st.text_input("KMeans k (leave blank for auto)", value="")
-        cluster_radius_km = st.text_input("Radius (km) for radius mode", value="")
+        cluster_radius_km = st.text_input(f"Radius ({dist_label}) for radius mode", value="")
         distance_model = st.selectbox("Distance model", options=["haversine","geodesic","euclidean"], index=0)
 
         st.divider(); st.subheader("Distance scope & heuristics")
@@ -215,16 +227,21 @@ else:
         else:
             fixed_strict_capacity = False
 
-        st.divider(); st.subheader("Post-processing")
-        compress_days = st.checkbox(
-            "Compress days after scheduling",
-            value=False,
-            help="Pack each merch's visits into as few days as possible without breaking capacity & distance rules."
-        )
+        # Hidden by default: can exceed capacity / break weekly frequency (see SHOW_EXPERIMENTAL)
+        compress_days = False
+        merge_utilization_threshold = 0.0
+        merge_cross_cluster = False
+        if SHOW_EXPERIMENTAL:
+            st.divider(); st.subheader("Post-processing")
+            compress_days = st.checkbox(
+                "Compress days after scheduling",
+                value=False,
+                help="Pack each merch's visits into as few days as possible without breaking capacity & distance rules."
+            )
 
-        st.divider(); st.subheader("Merge underutilized")
-        merge_utilization_threshold = st.slider("Utilization threshold (0 disables)", 0.0, 1.0, 0.0, 0.05)
-        merge_cross_cluster = st.checkbox("Allow cross-cluster merge", value=False)
+            st.divider(); st.subheader("Merge underutilized")
+            merge_utilization_threshold = st.slider("Utilization threshold (0 disables)", 0.0, 1.0, 0.0, 0.05)
+            merge_cross_cluster = st.checkbox("Allow cross-cluster merge", value=False)
 
         st.divider(); st.subheader("Road distances & routing")
         road_engine = st.selectbox("Road engine", options=["none","osrm"], index=0)
@@ -249,7 +266,7 @@ else:
                 f.write(uploaded.getbuffer())
 
             params = dict(
-                input_path=in_path, output_path=out_path,
+                input_path=in_path, output_path=out_path, units=units,
                 weeks=weeks, workdays=workdays, daily_capacity=daily_capacity,
                 speed=speed, default_travel_set=default_travel_set, default_travel=default_travel,
                 max_km_same_day=max_km_same_day, strict_same_merch=strict_same_merch,
@@ -289,6 +306,7 @@ else:
                 st.session_state["last_xlsx_bytes"] = xlsx_bytes
 
                 st.success("Schedule generated.")
-                st.download_button("⬇️ Download Excel (Schedule, Summary, Daily_KM, Weekly_KM)",
+                unit_tag = "Miles" if units == "mi" else "KM"
+                st.download_button(f"⬇️ Download Excel (Schedule, Summary, Daily{unit_tag}, Weekly_{unit_tag})",
                                    data=xlsx_bytes, file_name=DEFAULT_OUTPUT_NAME,
                                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")

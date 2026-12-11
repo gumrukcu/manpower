@@ -31,6 +31,7 @@ When you start the scheduler, you can adjust the following:
 
 | Setting | Description |
 |---------|-------------|
+| **Distance Unit** | Kilometers or Miles (`--units km\|mi`). Speed, max same-day distance and cluster radius are entered in this unit, and the output reports distances in it (`HopMiles`, `DailyMiles`, `Weekly_Miles` when Miles is selected). Calculations run in km internally. |
 | **Weeks** | Number of weeks to plan for |
 | **Workdays** | Number of working days per week (1–7) |
 | **Daily Capacity** | Total available working minutes per merchandiser per day |
@@ -50,6 +51,8 @@ When you start the scheduler, you can adjust the following:
 | **Merge Utilization Threshold** | Merge merchandisers with less daily work than this percentage |
 | **Merge Across Clusters** | Allow merging of merchandisers even if they work in different clusters |
 | **Verbose Mode** | Show detailed scheduling logs |
+
+> **Hidden in the web UI for now:** *Compress days*, *Merge underutilized* and *Minimum gap between same-store visits* have known bugs (they can exceed daily capacity, break weekly frequency or drop visits). The web app hides them and runs with them off. To show them, start the app with `SHOW_EXPERIMENTAL=1`. The CLI flags still exist.
 
 ---
 
