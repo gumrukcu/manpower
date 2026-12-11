@@ -34,7 +34,8 @@ def _load(xlsx_bytes: bytes):
     return pd.read_excel(io.BytesIO(xlsx_bytes), sheet_name=None)
 
 
-def render_results_summary(xlsx_bytes: bytes, log_text: str = "", units: str = "km"):
+def compute_summary(xlsx_bytes: bytes, units: str = "km") -> dict:
+    """Headline numbers of a plan (used by the results panel and stored with saved plans)."""
     sheets = _load(xlsx_bytes)
     sched = sheets.get("Schedule", pd.DataFrame())
     summary = sheets.get("Summary", pd.DataFrame())
@@ -42,22 +43,44 @@ def render_results_summary(xlsx_bytes: bytes, log_text: str = "", units: str = "
     unsched = sheets.get("Unscheduled", pd.DataFrame())
     total_sheet = sheets.get("Weekly_Miles" if units == "mi" else "Weekly_KM", pd.DataFrame())
     total_col = "TotalMiles" if units == "mi" else "TotalKM"
+    util = pd.to_numeric(summary.get("UtilizationPct", pd.Series(dtype=float)), errors="coerce")
+    scheduled, missed = len(sched), len(unsched)
+    required = scheduled + missed
+
+    def _num(x):
+        return None if x is None or pd.isna(x) else float(x)
+
+    return {
+        "scheduled": scheduled,
+        "unscheduled": missed,
+        "required": required,
+        "coverage_pct": (scheduled / required * 100.0) if required else 0.0,
+        "merchandisers": int(sched["Merchandiser"].nunique()) if not sched.empty else 0,
+        "merch_lower_bound": _num(_metric(effort, "Effort-based Merch (Global LB, Scheduled)")),
+        "peak_day_need": _num(_metric(effort, "Peak-day Effort Merch (Concurrency)")),
+        "daily_capacity": _num(_metric(effort, "Daily Capacity (min)")) or 0.0,
+        "avg_util_pct": float(util.mean()) if not util.dropna().empty else 0.0,
+        "max_util_pct": float(util.max()) if not util.dropna().empty else 0.0,
+        "days_over_capacity": int((util > 100.01).sum()),
+        "total_distance": float(pd.to_numeric(total_sheet.get(total_col, pd.Series(dtype=float)), errors="coerce").sum()),
+        "work_days": int(summary[["Merchandiser", "Day"]].drop_duplicates().shape[0]) if not summary.empty else 0,
+        "units": "mi" if units == "mi" else "km",
+    }
+
+
+def render_results_summary(xlsx_bytes: bytes, log_text: str = "", units: str = "km"):
+    sheets = _load(xlsx_bytes)
+    sched = sheets.get("Schedule", pd.DataFrame())
+    summary = sheets.get("Summary", pd.DataFrame())
+    unsched = sheets.get("Unscheduled", pd.DataFrame())
     u = "mi" if units == "mi" else "km"
 
-    scheduled = len(sched)
-    missed = len(unsched)
-    required = scheduled + missed
-    coverage = (scheduled / required * 100.0) if required else 0.0
-    merchs = sched["Merchandiser"].nunique() if not sched.empty else 0
-    lower_bound = _metric(effort, "Effort-based Merch (Global LB, Scheduled)")
-    peak_need = _metric(effort, "Peak-day Effort Merch (Concurrency)")
-    capacity = _metric(effort, "Daily Capacity (min)") or 0.0
-    util = pd.to_numeric(summary.get("UtilizationPct", pd.Series(dtype=float)), errors="coerce")
-    avg_util = float(util.mean()) if not util.empty else 0.0
-    max_util = float(util.max()) if not util.empty else 0.0
-    over_days = int((util > 100.01).sum())
-    total_dist = float(pd.to_numeric(total_sheet.get(total_col, pd.Series(dtype=float)), errors="coerce").sum())
-    work_days = summary[["Merchandiser", "Day"]].drop_duplicates().shape[0] if not summary.empty else 0
+    s = compute_summary(xlsx_bytes, units)
+    scheduled, missed, required = s["scheduled"], s["unscheduled"], s["required"]
+    coverage, merchs = s["coverage_pct"], s["merchandisers"]
+    lower_bound, peak_need, capacity = s["merch_lower_bound"], s["peak_day_need"], s["daily_capacity"]
+    avg_util, max_util, over_days = s["avg_util_pct"], s["max_util_pct"], s["days_over_capacity"]
+    total_dist, work_days = s["total_distance"], s["work_days"]
 
     st.markdown("### Optimization results")
 

@@ -1,0 +1,5 @@
+# Secrets: Supabase URL/keys go here locally, or in Streamlit Cloud -> Settings -> Secrets
+.streamlit/secrets.toml
+__pycache__/
+*.pyc
+.venv/
