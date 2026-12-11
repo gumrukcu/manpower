@@ -8,6 +8,7 @@ import streamlit as st
 
 from datetime import datetime, timezone
 
+from how_it_works_view import render_how_it_works
 from map_view import render_map_tab
 from results_view import compute_summary, render_results_summary
 from user_auth import accounts_enabled, render_user_badge, require_login
@@ -143,10 +144,10 @@ if not accounts_enabled():
     st.caption("Local mode: accounts are not configured, so plans are not saved.")
 
 if user:
-    tab_plans, tab_generate, tab_map = st.tabs(["📁 My plans", "📅 Generate plan", "🗺️ Map"])
+    tab_plans, tab_generate, tab_map, tab_how = st.tabs(["📁 My plans", "📅 Generate plan", "🗺️ Map", "ℹ️ How it works"])
 else:
     tab_plans = None
-    tab_generate, tab_map = st.tabs(["📅 Generate plan", "🗺️ Map"])
+    tab_generate, tab_map, tab_how = st.tabs(["📅 Generate plan", "🗺️ Map", "ℹ️ How it works"])
 
 with tab_generate:
     col1, col2 = st.columns([1.4, 1])
@@ -339,6 +340,7 @@ with tab_generate:
                 st.session_state["last_xlsx_bytes"] = xlsx_bytes
                 st.session_state["last_units"] = units
                 st.session_state["last_log"] = "".join(lines)
+                st.session_state["last_params"] = {k: v for k, v in params.items() if k not in ("input_path", "output_path")}
                 st.session_state.pop("plan_current", None)
 
                 if user:  # save automatically to My plans
@@ -375,7 +377,8 @@ with tab_generate:
         d1.download_button(f"⬇️ Download Excel (Schedule, Summary, Daily{unit_tag}, Weekly_{unit_tag})",
                            data=st.session_state["last_xlsx_bytes"], file_name=DEFAULT_OUTPUT_NAME,
                            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
-        d2.info("Open the **🗺️ Map** tab to see routes and coverage on the map.")
+        d2.info("Open the **🗺️ Map** tab to see routes on the map, and **ℹ️ How it works** for why the plan "
+                "came out this way.")
 
 # Map tab is filled after the Generate tab so a plan created in this run shows up immediately.
 with tab_map:
@@ -383,6 +386,20 @@ with tab_map:
         from my_plans_view import render_plan_picker
         render_plan_picker()
     render_map_tab(st.session_state.get("last_xlsx_bytes"))
+
+# How it works: the rules use the sidebar's current settings; "Why this result" explains the current plan.
+with tab_how:
+    _cur = st.session_state.get("plan_current") or {}
+    render_how_it_works(
+        dict(units=units, dist_label=dist_label, speed_label=speed_label, weeks=weeks, workdays=workdays,
+             daily_capacity=daily_capacity, speed=speed, default_travel_set=default_travel_set,
+             default_travel=default_travel, max_km_same_day=max_km_same_day, keep_store_together=keep_store_together,
+             partial_stores=partial_stores, distance_model=distance_model, distance_scope=distance_scope,
+             frequency_period=frequency_period, month_weeks=month_weeks, merch_mode=merch_mode,
+             merch_count=merch_count, merch_names=merch_names, road_engine=road_engine, home_base=home_base,
+             area_km=area_km, has_accounts=bool(user)),
+        st.session_state.get("last_xlsx_bytes"), st.session_state.get("last_units", "km"),
+        plan_params=st.session_state.get("last_params"), plan_name=_cur.get("name"))
 
 # My plans is filled last so a plan saved in this run is already in the list.
 if tab_plans is not None:

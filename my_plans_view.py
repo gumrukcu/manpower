@@ -38,6 +38,7 @@ def open_plan(row: dict, output_bytes: bytes) -> None:
     st.session_state["last_xlsx_bytes"] = output_bytes
     st.session_state["last_units"] = row.get("units", "km")
     st.session_state["last_log"] = row.get("log_text") or ""
+    st.session_state["last_params"] = row.get("params") or {}
     st.session_state["plan_current"] = {"id": row["id"], "name": row["name"]}
 
 
@@ -217,7 +218,7 @@ def render_my_plans() -> None:
     if b1.button("🗺️ Open on map", type="primary", use_container_width=True, key=f"open_{row['id']}"):
         open_plan(row, output_bytes)
         # rerun so the Generate and Map tabs (drawn earlier on the page) show this plan too
-        st.session_state["flash"] = f"Opened “{row['name']}”. You can see it on the 🗺️ Map tab."
+        st.session_state["flash"] = f"Opened “{row['name']}”. See it on the 🗺️ Map tab, and why it came out this way in ℹ️ How it works."
         st.rerun()
     b2.download_button("⬇️ Plan Excel", data=output_bytes, mime=XLSX_MIME, use_container_width=True,
                        file_name=f"{_safe_filename(row['name'])}.xlsx", key=f"dl_out_{row['id']}")
@@ -251,7 +252,7 @@ def render_my_plans() -> None:
                 invalidate_plans_list()
                 cur = st.session_state.get("plan_current")
                 if cur and cur["id"] == row["id"]:
-                    for k in ("plan_current", "last_xlsx_bytes", "last_units", "last_log"):
+                    for k in ("plan_current", "last_xlsx_bytes", "last_units", "last_log", "last_params"):
                         st.session_state.pop(k, None)
                 st.session_state["myplans_selected_id"] = None
                 st.session_state["myplans_version"] = version + 1  # clear the selection
