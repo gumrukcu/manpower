@@ -1,0 +1,5 @@
+[client]
+# Hide developer options (Deploy, rerun, settings...) for everyone.
+toolbarMode = "minimal"
+# Show a generic message instead of code details if something goes wrong.
+showErrorDetails = false

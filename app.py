@@ -28,6 +28,10 @@ CSS = """
 <style>
   .stApp { background: radial-gradient(1200px 800px at 20% -10%, #f8fbff 0%, white 55%) no-repeat; }
   header[data-testid="stHeader"] { background: transparent; }
+  /* Clean look for clients: hide the top-right toolbar (Share, GitHub, Fork, Deploy, ⋮ menu)
+     and the coloured line at the very top. The sidebar open/close button stays. */
+  [data-testid="stToolbar"], [data-testid="stToolbarActions"], [data-testid="stAppDeployButton"],
+  [data-testid="stMainMenu"], #MainMenu, [data-testid="stDecoration"] { display: none !important; visibility: hidden !important; }
   .title h1 { letter-spacing: .3px; }
   .pill { display:inline-block; padding:2px 8px; border-radius:9px; background:#eef2ff; color:#3730a3; font-size:.8rem; margin-left:6px; }
   .small-muted { color:#6b7280; font-size:.9rem; }
