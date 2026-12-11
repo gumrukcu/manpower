@@ -28,6 +28,8 @@ NEW:
 
 from __future__ import annotations
 
+from itertools import combinations
+
 import argparse
 import logging
 import math
@@ -318,6 +320,22 @@ def reorder_day_visits(visits, *, distance_model: str, road_engine: str, router_
     loop = _two_opt_once([home] + ordered + [dict(home)], distance_model=distance_model,
                          road_engine=road_engine, router_url=router_url)
     return [v for v in loop if not v.get("_home")] + missing
+
+
+def even_weekday_patterns(n: int, workdays: int) -> List[frozenset]:
+    """Weekday sets (0 = first workday) for n visits a week that are spread as evenly as possible over
+    the whole plan: with the same weekdays every week, the gaps between consecutive visits — counting
+    across the weekend into the next week — are all floor(workdays/n) or ceil(workdays/n) workdays.
+    E.g. 2 visits on 5 workdays -> gaps of 2-3 (Mon/Wed, Mon/Thu, Tue/Thu, Tue/Fri, Wed/Fri; never Mon/Fri)."""
+    if n <= 0 or n > workdays:
+        return []
+    lo, hi = workdays // n, -(-workdays // n)
+    out = []
+    for combo in combinations(range(workdays), n):
+        gaps = [combo[i + 1] - combo[i] for i in range(n - 1)] + [combo[0] + workdays - combo[-1]]
+        if all(lo <= g <= hi for g in gaps):
+            out.append(frozenset(combo))
+    return out
 
 
 def _route_km(visits, base, distance_model: str, road_engine: str, router_url: Optional[str]) -> float:
@@ -644,15 +662,22 @@ def schedule_with_constraints(
             if (v["Store"], v["City"]) in shadow[day_label]["stores"]:
                 return (False, 0.0, "duplicate_same_day")
 
-            # visit spacing: never twice on one day, and visits to a store in the same week at least
-            # MinGap workdays apart (MinGap = workdays // visits that week, e.g. 2x/week on 5 days -> 2)
+            # visit spacing: never twice on one day, and visits spread evenly over the plan
             idx = day_to_index[day_label]
-            gap = int(v.get("MinGap", 1) or 1)
-            for o in store_idx:
-                if o == idx:
-                    return (False, 0.0, "duplicate_same_day")
-                if o // workdays == idx // workdays and abs(o - idx) < gap:
+            if any(o == idx for o in store_idx):
+                return (False, 0.0, "duplicate_same_day")
+            patterns = v.get("Patterns")
+            if patterns:
+                # same weekdays every week, chosen from the evenly spaced patterns (see even_weekday_patterns)
+                used = {o % workdays for o in store_idx} | {idx % workdays}
+                if not any(used <= p for p in patterns):
                     return (False, 0.0, "visit_spacing")
+            else:
+                # uneven weekly counts / monthly: same-week visits at least MinGap workdays apart
+                gap = int(v.get("MinGap", 1) or 1)
+                for o in store_idx:
+                    if o // workdays == idx // workdays and abs(o - idx) < gap:
+                        return (False, 0.0, "visit_spacing")
 
             # min gap guard (workday slots)
             if min_gap_days and min_gap_days > 0:
@@ -801,12 +826,18 @@ def schedule_with_constraints(
 
         # Spacing per store and week (not per input row: duplicate rows of one store add up):
         # visits that week n -> at least workdays // n days apart; n > workdays can't all fit.
+        # If the store has the same number of visits in every week it is visited, it keeps the same
+        # weekdays every week, spaced evenly across weekends (Patterns); otherwise MinGap applies.
         for _tasks in tasks_by_store.values():
             _per_week = Counter(t["PreferredDaysOrdered"][0].split("-")[0] for t in _tasks)
+            _counts = set(_per_week.values())
+            _patterns = (even_weekday_patterns(next(iter(_counts)), workdays)
+                         if len(_counts) == 1 and next(iter(_counts)) <= workdays else None)
             for t in _tasks:
                 n_w = _per_week[t["PreferredDaysOrdered"][0].split("-")[0]]
                 t["MinGap"] = max(1, workdays // n_w)
                 t["TooMany"] = n_w > workdays
+                t["Patterns"] = _patterns or None
 
         for (store, city), store_visits in tasks_by_store.items():
             base_rot = _stable_id(f"{store}|{city}") % L
