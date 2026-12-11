@@ -158,7 +158,13 @@ def build_osrm_matrix(points: List[Tuple[float, float]], base_url: str, *, block
     if pause is None:  # be polite to the free public demo server (about 1 request per second)
         pause = 1.0 if "router.project-osrm.org" in base_url else 0.0
 
-    blocks = [list(range(s, min(s + block, n))) for s in range(0, n, block)]
+    # Equal-sized blocks (e.g. 151 -> 38+38+38+37, not 50+50+50+1): a 1-location block would mean a
+    # request from a store to itself, which OSRM rejects (and which we don't need: that distance is 0).
+    if n <= 1:
+        return {"points": n, "requests": 0, "failed_blocks": 0, "missing_pairs": 0, "seconds": 0.0}
+    nblocks = -(-n // block)                      # ceil(n / block)
+    size = -(-n // nblocks)                       # ceil(n / nblocks), always <= block
+    blocks = [list(range(s, min(s + size, n))) for s in range(0, n, size)]
     requests_made = failed = succeeded = 0
     t0 = time.time()
     for src in blocks:
