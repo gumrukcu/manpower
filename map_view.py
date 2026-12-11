@@ -10,6 +10,7 @@ Reads the Excel produced by scheduler.py and lets the user explore it:
 
 from __future__ import annotations
 
+import hashlib
 import io
 import re
 from datetime import datetime, timedelta, time as dtime
@@ -31,13 +32,15 @@ PALETTE = [
     "#b45309", "#c026d3", "#1d4ed8", "#e11d48",
 ]
 
+# Basemaps that need no API key. Each: (base tiles, attribution, optional labels overlay).
+# (CARTO "positron" now needs an API key, so it's not used.)
+_ESRI = "https://server.arcgisonline.com/ArcGIS/rest/services/{}/MapServer/tile/{{z}}/{{y}}/{{x}}"
 TILES = {
-    "Light": ("CartoDB positron", None),
-    "Streets": ("OpenStreetMap", None),
-    "Satellite": (
-        "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
-        "Tiles &copy; Esri",
-    ),
+    "Light": (_ESRI.format("Canvas/World_Light_Gray_Base"), "Tiles &copy; Esri",
+              _ESRI.format("Canvas/World_Light_Gray_Reference")),
+    "Streets": ("OpenStreetMap", None, None),
+    "Satellite": (_ESRI.format("World_Imagery"), "Tiles &copy; Esri",
+                  _ESRI.format("Reference/World_Boundaries_and_Places")),
 }
 
 MAP_CSS = """
@@ -122,15 +125,19 @@ def add_times(df: pd.DataFrame, start: dtime) -> pd.DataFrame:
 # ======================
 
 def _base_map(points: pd.DataFrame, tile_name: str) -> folium.Map:
-    tiles, attr = TILES[tile_name]
+    tiles, attr, labels = TILES[tile_name]
     if points.empty:
-        return folium.Map(location=[25.2, 55.3], zoom_start=10, tiles=tiles, attr=attr, control_scale=True)
-    fmap = folium.Map(location=[points["Lat"].mean(), points["Long"].mean()], zoom_start=11,
-                      tiles=tiles, attr=attr, control_scale=True)
-    sw = [points["Lat"].min(), points["Long"].min()]
-    ne = [points["Lat"].max(), points["Long"].max()]
-    if sw != ne:
-        fmap.fit_bounds([sw, ne], padding=(30, 30))
+        center, zoom = [25.2, 55.3], 10
+    else:
+        center, zoom = [points["Lat"].mean(), points["Long"].mean()], 14  # 14 = single location
+    fmap = folium.Map(location=center, zoom_start=zoom, tiles=tiles, attr=attr, control_scale=True, max_zoom=18)
+    if labels:
+        folium.TileLayer(labels, attr=attr, overlay=True, control=False, max_zoom=18).add_to(fmap)
+    if not points.empty:
+        sw = [points["Lat"].min(), points["Long"].min()]
+        ne = [points["Lat"].max(), points["Long"].max()]
+        if sw != ne:
+            fmap.fit_bounds([sw, ne], padding=(40, 40), max_zoom=15)
     Fullscreen(position="topleft").add_to(fmap)
     return fmap
 
@@ -303,7 +310,12 @@ def render_map_tab(xlsx_bytes: Optional[bytes]):
                    "Pick a single day to see routes.")
         fmap = build_coverage_map(df, colors, tile_name)
     _legend(colors, df["Merchandiser"].unique().tolist())
-    st_folium(fmap, height=620, use_container_width=True, returned_objects=[], key="schedule_map")
+    # A new key per filter combination makes the map re-zoom to the visible stores;
+    # with a fixed key streamlit-folium keeps the old zoom/position after filtering.
+    view_sig = repr((week, day, sorted(merch_sel), sorted(city_sel), sorted(cluster_sel), search.strip().lower(),
+                     tile_name, single_day and show_lines, len(df)))
+    map_key = "schedule_map_" + hashlib.md5(view_sig.encode("utf-8")).hexdigest()[:10]
+    st_folium(fmap, height=620, use_container_width=True, returned_objects=[], key=map_key)
 
     no_gps = df[df["Lat"].isna() | df["Long"].isna()]
     if not no_gps.empty:
