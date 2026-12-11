@@ -37,14 +37,14 @@ You need an Excel file with these columns (names must match exactly):
 | **Max distance between same-day visits** | Stores on the same day of one merchandiser must be within this distance (see *Distance scope*) |
 | **Keep each store with one merchandiser** | On (default): all visits to a store are done by the same merchandiser. Off (`--split_stores`): visits may be shared |
 | **If a store's visits don't all fit** | *Skip the whole store* (default) or *Schedule the visits that fit* (`--partial_stores`) |
-| **Cluster mode / KMeans k / Radius** | How stores are grouped into clusters (the order in which they're planned). KMeans k blank = √(number of stores) |
+| **Cluster mode / KMeans k / Radius** *(Advanced settings)* | How stores are grouped into clusters, which sets the order in which they're planned (never who serves a store). KMeans k blank = √(number of stores) |
 | **Distance model** | *haversine* (sphere, fast) or *geodesic* (Earth's real shape). Both are straight-line distances |
 | **Distance scope** | *all_day*: every pair of same-day stores within the max distance; *adjacent*: only consecutive stops |
 | **Default frequency period / Weeks per month** | Whether *Frequency* is per week or per month, and how many weeks a month has (4.345) |
 | **Fixed merch pool** | Optional: plan with exactly N merchandisers (or given names); what doesn't fit is unscheduled |
 | **Road engine** | *none* (straight-line) or *osrm* (road distances from an OSRM server) |
 | **Home base / Area size** | See *Home base (areas)* below |
-| **Advanced** | Haversine cache precision, verbose logs, random seed (used by KMeans) |
+| **Advanced settings** | A collapsed section at the bottom of the sidebar: Clustering, haversine cache precision, verbose logs, random seed (used by KMeans). The defaults apply while it's closed |
 
 > **Hidden in the web UI for now:** *Compress days*, *Merge underutilized* and *Minimum gap between same-store visits* have known bugs (they can exceed daily capacity, break weekly frequency or drop visits). The web app hides them and runs with them off. To show them, start the app with `SHOW_EXPERIMENTAL=1`. The CLI flags still exist.
 
