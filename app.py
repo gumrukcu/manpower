@@ -108,9 +108,6 @@ def build_cli_args(params: dict):
     if params["road_engine"] != "none":
         add_flag("--router_url", params["router_url"])  # only when using OSRM
 
-    # NEW: Day-KM computation mode (route | table)
-    add_flag("--router_mode", params.get("router_mode", "route"))
-
     # Caching & reproducibility
     add_flag("--cache_precision", params["cache_precision"])  # haversine/geodesic rounding
     if params["verbose"]:
@@ -251,7 +248,6 @@ with tab_generate:
         st.divider(); st.subheader("Road distances & routing")
         road_engine = st.selectbox("Road engine", options=["none","osrm"], index=0)
         router_url = st.text_input("OSRM base URL", value="https://router.project-osrm.org")
-        router_mode = st.selectbox("Daily KM computation via OSRM", options=["route","table"], index=0, help="'table' batches hop distances per day and can be faster.")
 
         st.divider(); st.subheader("Advanced")
         cache_precision = st.slider("Haversine cache precision (decimals)", 0, 7, 5)
@@ -285,8 +281,8 @@ with tab_generate:
                 min_gap_days=min_gap_days, seed=seed,
                 # Merge & misc
                 merge_utilization_threshold=merge_utilization_threshold, merge_cross_cluster=merge_cross_cluster,
-                # Road distance + report hop mode
-                road_engine=road_engine, router_url=router_url, router_mode=router_mode,
+                # Road distance
+                road_engine=road_engine, router_url=router_url,
                 cache_precision=cache_precision, verbose=verbose,
                 compress_days=compress_days,
             )

@@ -942,7 +942,9 @@ def compute_day_km(
     df["PrevLon"] = df.groupby(["Merchandiser", "Day"])["Long"].shift()
     df["HopKM"] = 0.0
 
-    if road_engine == "osrm" and router_url and router_mode == "table":
+    # 'table' mode is only for the old per-pair setup: when the distance table was fetched up front
+    # (build_osrm_matrix), looking hops up is instant and needs no extra requests.
+    if road_engine == "osrm" and router_url and router_mode == "table" and _ROAD_MATRIX is None:
         # batch per day
         for (m, d), g in df.groupby(["Merchandiser", "Day"]):
             g = g.sort_values("Seq")
@@ -1154,7 +1156,7 @@ def main():
     p.add_argument("--road_engine", choices=["none", "osrm"], default="none", help="Use road-network routing for distances")
     p.add_argument("--router_url", type=str, default="https://router.project-osrm.org", help="OSRM base URL")
     p.add_argument("--compress_days", action="store_true", help="After initial scheduling, fold each merch's visits into the fewest days possible without breaking capacity/distance rules.")
-    p.add_argument("--router_mode", choices=["route","table"], default="route", help="Use OSRM /table to batch day hops")
+    p.add_argument("--router_mode", choices=["route","table"], default="route", help="Deprecated: ignored when road distances are fetched up front (always, with --road_engine osrm)")
     # NEW: minimum gap in workdays between visits to the same store
     p.add_argument("--min_gap_days", type=int, default=0, help="Minimum number of workday slots between two visits to the same (Store,City). 0 = disabled")
 
