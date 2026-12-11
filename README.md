@@ -59,6 +59,8 @@ You need an Excel file with these columns (names must match exactly):
 6. **Output:** writes the Excel and the summary.
 
 ### Rules the planner always applies
+The app's **ℹ️ How it works** tab shows these rules filled in with the current settings, plus a *Why this result* section for the open plan (team size, where the time goes, visit days, and what to change for unscheduled visits).
+
 These are built in (no setting), so you know exactly what the planner does:
 
 1. **Daily capacity is never exceeded.** Visit minutes + travel (incl. home trips) stay within *Daily Capacity* for every merchandiser-day.
