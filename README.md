@@ -122,20 +122,34 @@ python3 scheduler.py     --input "Coverage_Max.xlsx"     --output "Schedule.xlsx
 ---
 
 ## User accounts & saved plans (Supabase)
-With Supabase configured, users sign up / log in (email + password), every plan they run is saved automatically, and **📁 My plans** lets them open, rename, download or delete their plans. Each user only ever sees their own plans: the database enforces this with Row Level Security.
+With Supabase configured, users log in with email and password, every plan they run is saved automatically, and **📁 My plans** lets them open, rename, download or delete their plans. Each user only ever sees their own plans: the database enforces this with Row Level Security.
 Without Supabase settings the app runs in **local mode** (no login, nothing saved), the same as before.
+
+By default, **accounts are created by the administrator** (you) and the app sends no emails. The login page only has **Log in**. Users can change their own password from **🔑 Password** at the top of the app.
 
 **One-time setup**
 1. In Supabase, open **SQL Editor**, paste [`supabase/schema.sql`](supabase/schema.sql) and click **Run**.
-2. Optional for testing: **Authentication → Sign In / Providers → Email** → turn off **Confirm email**.
-3. For **Forgot password**, edit **Authentication → Emails → Reset Password** so the email includes the 6-digit code `{{ .Token }}`.
-4. Add the two settings:
+2. **Authentication → Sign In / Providers**: turn off **Allow new users to sign up** and **Confirm email**.
+3. Add the two settings:
    - **Locally:** copy `.streamlit/secrets.toml.example` to `.streamlit/secrets.toml` and fill it in. That file is git-ignored.
-   - **Streamlit Cloud:** go to **App → Settings → Secrets** and paste the same two lines.
+   - **Streamlit Cloud:** go to **App → Settings → Secrets** and paste the same lines.
    ```toml
    SUPABASE_URL = "https://<project-ref>.supabase.co"
    SUPABASE_ANON_KEY = "<anon / publishable key>"
    ```
    Never use the `service_role` / secret key in the app.
+
+**Managing users (Supabase → Authentication → Users)**
+- **Add a client:** **Add user → Create new user**. Enter their email and a temporary password, tick **Auto Confirm User**, then **Create user**. Send them the app link and the password, ideally through different channels.
+- **Reset a forgotten password:** in **SQL Editor**, run this with their email and a new temporary password:
+  ```sql
+  update auth.users
+     set encrypted_password = extensions.crypt('NEW-TEMP-PASSWORD', extensions.gen_salt('bf'))
+   where email = 'client@example.com';
+  ```
+  They can then change it themselves from **🔑 Password**.
+- **Remove access:** **⋯ → Delete user**. ⚠️ This also deletes all of that user's saved plans.
+
+**Optional: self sign-up and password-reset emails.** Add `ALLOW_SIGNUP = true` and/or `ALLOW_PASSWORD_RESET_EMAIL = true` to the secrets, and turn the matching options on in Supabase. These need Supabase to send email. To send from your own address (e.g. FieldPie), set up **custom SMTP** in Supabase first. For the reset email, the template must include the 6-digit code `{{ .Token }}`.
 
 Note: a login lasts for the browser session. Refreshing the page asks the user to log in again.

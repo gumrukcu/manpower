@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""User accounts with Supabase Auth: sign up, log in, forgot password, log out.
+"""User accounts with Supabase Auth: log in, change password, log out
+(optionally sign up and forgot-password by email).
 
 Configuration (never commit real values):
   .streamlit/secrets.toml  (or Streamlit Cloud -> Settings -> Secrets)
       SUPABASE_URL = "https://<project>.supabase.co"
       SUPABASE_ANON_KEY = "<anon / publishable key>"
+      # optional, both off by default (accounts are created by an admin, no emails):
+      # ALLOW_SIGNUP = true
+      # ALLOW_PASSWORD_RESET_EMAIL = true
 Environment variables with the same names also work.
 
 If neither is set, the app runs in "local mode": no accounts and nothing is saved.
@@ -35,6 +39,21 @@ def supabase_settings() -> Tuple[Optional[str], Optional[str]]:
     except Exception:  # malformed secrets file: fall back to environment variables
         pass
     return (url or os.environ.get("SUPABASE_URL"), key or os.environ.get("SUPABASE_ANON_KEY"))
+
+
+def setting_on(name: str) -> bool:
+    """Optional on/off settings (secrets or environment), off by default:
+    ALLOW_SIGNUP                - show 'Create account' (also turn on sign-ups in Supabase)
+    ALLOW_PASSWORD_RESET_EMAIL  - show 'Forgot password' (needs Supabase to send emails)"""
+    val = None
+    try:
+        if st.secrets.load_if_toml_exists():
+            val = st.secrets.get(name)
+    except Exception:
+        pass
+    if val is None:
+        val = os.environ.get(name)
+    return str(val).strip().lower() in ("1", "true", "yes", "on")
 
 
 def accounts_enabled() -> bool:
@@ -105,12 +124,45 @@ def require_login() -> Optional[dict]:
 
 
 def render_user_badge(user: dict) -> None:
-    c1, c2 = st.columns([6, 1])
+    c1, c2, c3 = st.columns([5, 1.3, 1])
     c1.markdown(f'<p class="small-muted" style="text-align:right;margin-top:8px">Signed in as <b>{user["email"]}</b></p>',
                 unsafe_allow_html=True)
-    if c2.button("Log out", use_container_width=True):
+    with c2.popover("🔑 Password", use_container_width=True):
+        _change_password_form(user)
+    if c3.button("Log out", use_container_width=True):
         logout("You have been logged out.")
         st.rerun()
+
+
+def _change_password_form(user: dict) -> None:
+    st.markdown("**Change your password**")
+    with st.form("change_password_form", border=False, clear_on_submit=False):
+        current = st.text_input("Current password", type="password", key="cp_current")
+        p1 = st.text_input("New password", type="password", key="cp_new",
+                           help=f"At least {MIN_PASSWORD_LEN} characters.")
+        p2 = st.text_input("Repeat new password", type="password", key="cp_new2")
+        ok = st.form_submit_button("Change password", type="primary")
+    if ok:
+        if len(p1) < MIN_PASSWORD_LEN:
+            st.error(f"New password must be at least {MIN_PASSWORD_LEN} characters.")
+            return
+        if p1 != p2:
+            st.error("New passwords don't match.")
+            return
+        if p1 == current:
+            st.error("The new password must be different from the current one.")
+            return
+        client = get_client()
+        try:  # confirm the current password first, so a left-open session can't change it
+            client.auth.sign_in_with_password({"email": user["email"], "password": current})
+        except Exception:
+            st.error("Current password is incorrect.")
+            return
+        try:
+            client.auth.update_user({"password": p1})
+            st.success("Password changed. Use the new password next time you log in.")
+        except Exception as e:
+            st.error(_error_text(e))
 
 
 def _render_auth_page() -> None:
@@ -122,13 +174,22 @@ def _render_auth_page() -> None:
         notice = st.session_state.pop("auth_notice", None)
         if notice:
             st.info(notice)
-        t_login, t_signup, t_reset = st.tabs(["Log in", "Create account", "Forgot password"])
-        with t_login:
+        signup, reset = setting_on("ALLOW_SIGNUP"), setting_on("ALLOW_PASSWORD_RESET_EMAIL")
+        if not signup and not reset:
+            # Accounts are created by the administrator; no emails are sent.
             _login_form()
-        with t_signup:
-            _signup_form()
-        with t_reset:
-            _reset_form()
+            st.caption("No account yet, or forgot your password? Contact your FieldPie administrator.")
+            return
+        names = ["Log in"] + (["Create account"] if signup else []) + (["Forgot password"] if reset else [])
+        tabs = dict(zip(names, st.tabs(names)))
+        with tabs["Log in"]:
+            _login_form()
+        if signup:
+            with tabs["Create account"]:
+                _signup_form()
+        if reset:
+            with tabs["Forgot password"]:
+                _reset_form()
 
 
 def _login_form() -> None:
