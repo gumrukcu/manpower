@@ -117,8 +117,11 @@ def render_my_plans() -> None:
         b3.download_button("⬇️ Store list", data=input_bytes, mime=XLSX_MIME, use_container_width=True,
                            file_name=row.get("input_filename") or "store_list.xlsx", key=f"dl_in_{row['id']}")
     with b4.popover("✏️ Rename", use_container_width=True):
-        new_name = st.text_input("New name", value=row["name"], key=f"rename_input_{row['id']}")
-        if st.button("Save name", key=f"rename_save_{row['id']}"):
+        # A form sends the typed name and the click together (outside a form the click can be lost).
+        with st.form(f"rename_form_{row['id']}", border=False):
+            new_name = st.text_input("New name", value=row["name"], key=f"rename_input_{row['id']}")
+            save_clicked = st.form_submit_button("Save name")
+        if save_clicked:
             try:
                 plans_db.rename_plan(row["id"], new_name)
                 cache.pop(row["id"], None)

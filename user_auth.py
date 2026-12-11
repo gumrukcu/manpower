@@ -27,9 +27,12 @@ _SESSION_KEYS = ("sb_client", "sb_user", "reset_email")
 def supabase_settings() -> Tuple[Optional[str], Optional[str]]:
     url = key = None
     try:
-        url = st.secrets.get("SUPABASE_URL")
-        key = st.secrets.get("SUPABASE_ANON_KEY")
-    except Exception:  # no secrets file at all
+        # load_if_toml_exists() checks quietly; reading st.secrets directly would show a
+        # red "No secrets found" box on the page when there is no secrets file (local mode).
+        if st.secrets.load_if_toml_exists():
+            url = st.secrets.get("SUPABASE_URL")
+            key = st.secrets.get("SUPABASE_ANON_KEY")
+    except Exception:  # malformed secrets file: fall back to environment variables
         pass
     return (url or os.environ.get("SUPABASE_URL"), key or os.environ.get("SUPABASE_ANON_KEY"))
 

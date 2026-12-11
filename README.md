@@ -118,3 +118,24 @@ python3 scheduler.py     --input "Coverage_Max.xlsx"     --output "Schedule.xlsx
 - If your regions are far apart, use **cluster_mode radius** with a sensible `cluster_radius_km`.
 - Use **merge_utilization_threshold** to avoid part-time merchandisers unless needed.
 - Use **strict_same_merch** if you want consistent store-merchandiser relationships.
+
+---
+
+## User accounts & saved plans (Supabase)
+With Supabase configured, users sign up / log in (email + password), every plan they run is saved automatically, and **📁 My plans** lets them open, rename, download or delete their plans. Each user only ever sees their own plans: the database enforces this with Row Level Security.
+Without Supabase settings the app runs in **local mode** (no login, nothing saved), the same as before.
+
+**One-time setup**
+1. In Supabase, open **SQL Editor**, paste [`supabase/schema.sql`](supabase/schema.sql) and click **Run**.
+2. Optional for testing: **Authentication → Sign In / Providers → Email** → turn off **Confirm email**.
+3. For **Forgot password**, edit **Authentication → Emails → Reset Password** so the email includes the 6-digit code `{{ .Token }}`.
+4. Add the two settings:
+   - **Locally:** copy `.streamlit/secrets.toml.example` to `.streamlit/secrets.toml` and fill it in. That file is git-ignored.
+   - **Streamlit Cloud:** go to **App → Settings → Secrets** and paste the same two lines.
+   ```toml
+   SUPABASE_URL = "https://<project-ref>.supabase.co"
+   SUPABASE_ANON_KEY = "<anon / publishable key>"
+   ```
+   Never use the `service_role` / secret key in the app.
+
+Note: a login lasts for the browser session. Refreshing the page asks the user to log in again.
