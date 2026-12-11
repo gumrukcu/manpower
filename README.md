@@ -95,8 +95,8 @@ The output Excel file contains 4 sheets:
 After you run the scheduler, open the **🗺️ Map** tab. You can also load a schedule Excel you generated earlier with **Load a schedule file**.
 
 - **Filters:** week, day, merchandisers, city, cluster, and store-name search.
-- **One day selected:** each merchandiser's route is drawn in its own colour, with numbered stops in visit order. Click a stop to see estimated arrival/leave times, time in store and travel.
-- **All days:** store coverage. Each store is one dot, coloured by its merchandiser and sized by number of visits.
+- **Routes view (default):** each merchandiser's route is drawn in its own colour, with numbered stops in visit order. Every leg has a direction arrow. Hover a leg to see *Stop 2 → Stop 3*, the two store names, distance, travel minutes and leave/arrive times. Click a stop to see its details. Works for one day or all days; pick one day or one merchandiser for the clearest picture.
+- **Store coverage view:** each store is one dot, coloured by its merchandiser and sized by number of visits.
 - **Summary numbers** for the current filters: visits, stores, merchandisers, travel distance, average day utilization.
 - **Itinerary table** below the map with arrival times (set **Day starts at**), downloadable as CSV.
 - **Map style:** Light, Streets or Satellite. There's a fullscreen button, and the layer menu shows or hides individual merchandisers.

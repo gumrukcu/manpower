@@ -10,7 +10,6 @@ Reads the Excel produced by scheduler.py and lets the user explore it:
 
 from __future__ import annotations
 
-import hashlib
 import io
 import re
 from datetime import datetime, timedelta, time as dtime
@@ -19,8 +18,10 @@ from typing import Dict, List, Optional
 import folium
 import pandas as pd
 import streamlit as st
-from folium.plugins import Fullscreen
-from streamlit_folium import st_folium
+import json
+
+import streamlit.components.v1 as components
+from folium.plugins import Fullscreen, PolyLineTextPath
 
 WEEKDAY_ORDER = {"Mon": 0, "Tue": 1, "Wed": 2, "Thu": 3, "Fri": 4, "Sat": 5, "Sun": 6}
 ALL = "All"
@@ -133,13 +134,39 @@ def _base_map(points: pd.DataFrame, tile_name: str) -> folium.Map:
     fmap = folium.Map(location=center, zoom_start=zoom, tiles=tiles, attr=attr, control_scale=True, max_zoom=18)
     if labels:
         folium.TileLayer(labels, attr=attr, overlay=True, control=False, max_zoom=18).add_to(fmap)
+    bounds = None
     if not points.empty:
-        sw = [points["Lat"].min(), points["Long"].min()]
-        ne = [points["Lat"].max(), points["Long"].max()]
+        sw = [float(points["Lat"].min()), float(points["Long"].min())]
+        ne = [float(points["Lat"].max()), float(points["Long"].max())]
         if sw != ne:
-            fmap.fit_bounds([sw, ne], padding=(40, 40), max_zoom=15)
+            bounds = [sw, ne]
+            fmap.fit_bounds(bounds, padding=(40, 40), max_zoom=15)
     Fullscreen(position="topleft").add_to(fmap)
+    _add_refit_on_show(fmap, bounds)
     return fmap
+
+
+def _add_refit_on_show(fmap: folium.Map, bounds) -> None:
+    """The map is often created while its tab is hidden (size 0), which leaves it blank / mis-zoomed.
+    When the map container gets a real size, redraw it and fit the stores again."""
+    js = """
+    (function () {
+      // This runs before folium creates the map object, so look it up when it's needed.
+      var b = %(bounds)s, el = document.getElementById('%(name)s');
+      if (!el || typeof ResizeObserver === 'undefined') return;
+      var hidden = el.clientWidth < 10 || el.clientHeight < 10;
+      new ResizeObserver(function () {
+        var m = window['%(name)s'];
+        var nowHidden = el.clientWidth < 10 || el.clientHeight < 10;
+        if (m && !nowHidden) {
+          m.invalidateSize();
+          if (hidden && b) { m.fitBounds(b, {padding: [40, 40], maxZoom: 15}); }
+        }
+        hidden = nowHidden;
+      }).observe(el);
+    })();
+    """ % {"name": fmap.get_name(), "bounds": json.dumps(bounds) if bounds else "null"}
+    fmap.get_root().script.add_child(folium.Element(js))
 
 
 def _numbered_icon(n: int, color: str) -> folium.DivIcon:
@@ -162,10 +189,19 @@ def build_route_map(df: pd.DataFrame, colors: Dict[str, str], unit: str, tile_na
         g = pts[pts["Merchandiser"] == merch].sort_values(["DayOrder", "Seq"])
         layer = folium.FeatureGroup(name=f'<span style="color:{color}">●</span> {merch}', show=True)
         for _, day_g in g.groupby("Day", sort=False):
-            coords = day_g[["Lat", "Long"]].values.tolist()
-            if show_lines and len(coords) > 1:
-                folium.PolyLine(coords, color=color, weight=4, opacity=0.8,
-                                tooltip=f"{merch} · {day_g['Day'].iat[0]}").add_to(layer)
+            rows = list(day_g.itertuples(index=False))
+            if show_lines:
+                # One segment per leg (stop i -> stop i+1) with a direction arrow and a from/to tooltip.
+                for a, b in zip(rows, rows[1:]):
+                    tip = (f'<b style="color:{color}">{merch}</b> · {b.Day}<br>'
+                           f'Stop {int(a.Seq)} → Stop {int(b.Seq)}<br>'
+                           f'{a.Store} → {b.Store}<br>'
+                           f'{b.Hop:.1f} {unit} · {b.ActualTravel:.0f} min · leave {a.Leave}, arrive {b.Arrive}')
+                    seg = folium.PolyLine([[a.Lat, a.Long], [b.Lat, b.Long]], color=color, weight=4,
+                                          opacity=0.85, tooltip=folium.Tooltip(tip, sticky=True))
+                    seg.add_to(layer)
+                    PolyLineTextPath(seg, "►", center=True, offset=5,
+                                     attributes={"fill": color, "font-size": "14", "font-weight": "bold"}).add_to(layer)
             for _, r in day_g.iterrows():
                 popup = _popup([
                     f'<b style="font-size:14px">{r["Store"]}</b><br>',
@@ -300,22 +336,25 @@ def render_map_tab(xlsx_bytes: Optional[bytes]):
     st.markdown("</div>", unsafe_allow_html=True)
 
     # ---- map ----
-    single_day = day != ALL
-    if single_day:
-        show_lines = st.toggle("Show route lines", value=True)
-        st.caption("Numbers show the visit order. Click a stop for arrival time and details.")
+    v1, v2 = st.columns([2, 3])
+    view = v1.radio("View", ["Routes", "Store coverage"], horizontal=True,
+                    help="Routes: each merchandiser's visits in order, with arrows. "
+                         "Store coverage: one dot per store, sized by number of visits.")
+    if view == "Routes":
+        show_lines = v2.toggle("Show route lines", value=True)
+        tip = "Numbers show the visit order. Hover a line for from → to details; click a stop for arrival time."
+        if day == ALL and df[["Merchandiser", "Day"]].drop_duplicates().shape[0] > 10:
+            tip += " Tip: pick one day or one merchandiser for a clearer picture."
+        st.caption(tip)
         fmap = build_route_map(df, colors, unit, tile_name, show_lines)
     else:
-        st.caption("Each dot is a store, coloured by its merchandiser and sized by number of visits. "
-                   "Pick a single day to see routes.")
+        st.caption("Each dot is a store, coloured by its merchandiser and sized by number of visits.")
         fmap = build_coverage_map(df, colors, tile_name)
     _legend(colors, df["Merchandiser"].unique().tolist())
-    # A new key per filter combination makes the map re-zoom to the visible stores;
-    # with a fixed key streamlit-folium keeps the old zoom/position after filtering.
-    view_sig = repr((week, day, sorted(merch_sel), sorted(city_sel), sorted(cluster_sel), search.strip().lower(),
-                     tile_name, single_day and show_lines, len(df)))
-    map_key = "schedule_map_" + hashlib.md5(view_sig.encode("utf-8")).hexdigest()[:10]
-    st_folium(fmap, height=620, use_container_width=True, returned_objects=[], key=map_key)
+    # Fixed-height iframe: it keeps its size even while the Map tab is hidden, and the map
+    # re-fits itself when it becomes visible (see _add_refit_on_show). New HTML per filter change
+    # also means the map always zooms to the stores currently shown.
+    components.html(fmap.get_root().render(), height=620)
 
     no_gps = df[df["Lat"].isna() | df["Long"].isna()]
     if not no_gps.empty:
