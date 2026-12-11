@@ -91,6 +91,20 @@ The output Excel file contains 4 sheets:
 
 ---
 
+## Map view (web app)
+After you run the scheduler, open the **🗺️ Map** tab. You can also load a schedule Excel you generated earlier with **Load a schedule file**.
+
+- **Filters:** week, day, merchandisers, city, cluster, and store-name search.
+- **One day selected:** each merchandiser's route is drawn in its own colour, with numbered stops in visit order. Click a stop to see estimated arrival/leave times, time in store and travel.
+- **All days:** store coverage. Each store is one dot, coloured by its merchandiser and sized by number of visits.
+- **Summary numbers** for the current filters: visits, stores, merchandisers, travel distance, average day utilization.
+- **Itinerary table** below the map with arrival times (set **Day starts at**), downloadable as CSV.
+- **Map style:** Light, Streets or Satellite. There's a fullscreen button, and the layer menu shows or hides individual merchandisers.
+
+The map needs internet access in the browser (map tiles and the Leaflet library load from public CDNs).
+
+---
+
 ## 5. Example Run
 ```bash
 python3 scheduler.py     --input "Coverage_Max.xlsx"     --output "Schedule.xlsx"     --weeks 1     --workdays 6     --daily_capacity 480     --cluster_mode radius     --cluster_radius_km 100     --distance_model haversine     --max_km_same_day 100     --merge_utilization_threshold 0.3     --merge_cross_cluster     --verbose

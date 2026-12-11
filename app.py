@@ -1,13 +1,12 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 
-import os, io, sys, re, math, tempfile, subprocess
-from hashlib import md5
+import os, io, sys, tempfile, subprocess
 
 import pandas as pd
 import streamlit as st
-import folium
-from streamlit_folium import st_folium
+
+from map_view import render_map_tab
 
 # ======================
 # Config & simple styles
@@ -114,48 +113,20 @@ def build_cli_args(params: dict):
     add_flag("--compress_days", params.get("compress_days", False))
     return args
 
-# ===============
-# Map helpers
-# ===============
-def week_key(day_str: str):
-    m = re.search(r"Week(\d+)", str(day_str) if pd.notna(day_str) else "")
-    return (int(m.group(1)) if m else 1, str(day_str))
-
-def color_for_merch(name: str):
-    h = md5(str(name).encode("utf-8")).hexdigest()
-    r = 100 + (int(h[0:2], 16) % 156)
-    g = 100 + (int(h[2:4], 16) % 156)
-    b = 100 + (int(h[4:6], 16) % 156)
-    return "#{:02x}{:02x}{:02x}".format(r, g, b)
-
-# --------------
-# Simple nav bar
-# --------------
-def render_linkbar():
-    st.markdown(
-        f'<div class="linkbar"><a href="#generate">Generate</a><a href="#map">Map</a></div>',
-        unsafe_allow_html=True,
-    )
-
 # -------------
-# HOME / GENERATE VIEW
+# PAGE: Generate plan | Map
 # -------------
-if "view" not in st.session_state:
-    st.session_state["view"] = "generate"
-
 st.set_page_config(page_title=PAGE_TITLE, page_icon=PAGE_ICON, layout="wide")
 st.markdown(CSS, unsafe_allow_html=True)
+st.markdown(
+    '<div class="title"><h1>Smart Merchandiser Planner <span class="pill">web UI</span></h1>'
+    '<p class="small-muted">Upload your Excel, configure options, generate the plan — then explore it in the Map tab.</p></div>',
+    unsafe_allow_html=True
+)
 
-if st.session_state.get("view") == "map":
-    st.title("Map")
-    st.write("(Map view content omitted for brevity; unchanged logic for plotting routes and markers.)")
-else:
-    st.markdown(
-        '<div class="title"><h1>Smart Merchandiser Planner <span class="pill">web UI</span></h1>'
-        '<p class="small-muted">Upload your Excel, configure options, generate the plan — then jump to the Map view.</p></div>',
-        unsafe_allow_html=True
-    )
+tab_generate, tab_map = st.tabs(["📅 Generate plan", "🗺️ Map"])
 
+with tab_generate:
     col1, col2 = st.columns([1.4, 1])
     with col1:
         uploaded = st.file_uploader(
@@ -304,9 +275,16 @@ else:
                 with open(out_path, "rb") as f:
                     xlsx_bytes = f.read()
                 st.session_state["last_xlsx_bytes"] = xlsx_bytes
+                st.session_state["last_units"] = units
 
-                st.success("Schedule generated.")
-                unit_tag = "Miles" if units == "mi" else "KM"
-                st.download_button(f"⬇️ Download Excel (Schedule, Summary, Daily{unit_tag}, Weekly_{unit_tag})",
-                                   data=xlsx_bytes, file_name=DEFAULT_OUTPUT_NAME,
-                                   mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+    # Result stays available after any later interaction (not only right after Run)
+    if st.session_state.get("last_xlsx_bytes"):
+        unit_tag = "Miles" if st.session_state.get("last_units") == "mi" else "KM"
+        st.success("Schedule generated. Open the **🗺️ Map** tab to explore it.")
+        st.download_button(f"⬇️ Download Excel (Schedule, Summary, Daily{unit_tag}, Weekly_{unit_tag})",
+                           data=st.session_state["last_xlsx_bytes"], file_name=DEFAULT_OUTPUT_NAME,
+                           mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+
+# Map tab is filled after the Generate tab so a plan created in this run shows up immediately.
+with tab_map:
+    render_map_tab(st.session_state.get("last_xlsx_bytes"))
