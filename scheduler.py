@@ -77,6 +77,7 @@ def _haversine_km(lat1, lon1, lat2, lon2) -> float:
 
 
 CACHED_PREC = 5
+KM_PER_MILE = 1.609344
 
 
 def _set_cache_precision(n: int):
@@ -1071,8 +1072,21 @@ def main():
     # NEW: minimum gap in workdays between visits to the same store
     p.add_argument("--min_gap_days", type=int, default=0, help="Minimum number of workday slots between two visits to the same (Store,City). 0 = disabled")
 
+    p.add_argument("--units", choices=["km", "mi"], default="km",
+                   help="Distance unit for inputs (--max_km_same_day, --cluster_radius_km, --speed) and for the output report. "
+                        "All internal calculations stay in km.")
+
     args = p.parse_args()
     logging.basicConfig(level=logging.INFO if args.verbose else logging.WARNING, format="%(message)s")
+
+    # Inputs given in miles / mph are converted to km / km/h; everything below works in km.
+    if args.units == "mi":
+        args.max_km_same_day = args.max_km_same_day * KM_PER_MILE if args.max_km_same_day else args.max_km_same_day
+        args.cluster_radius_km = args.cluster_radius_km * KM_PER_MILE if args.cluster_radius_km else args.cluster_radius_km
+        args.speed = args.speed * KM_PER_MILE
+    to_unit = (1.0 / KM_PER_MILE) if args.units == "mi" else 1.0
+    U = "mi" if args.units == "mi" else "km"
+    UL = "Miles" if args.units == "mi" else "KM"
     _set_cache_precision(args.cache_precision)
     np.random.seed(args.seed)
 
@@ -1179,7 +1193,7 @@ def main():
         print(f"- {r['Merchandiser']}: avg/day={int(round(r['AvgMinutesPerActiveDay']))} min, avg/week={int(round(r['AvgMinutesPerWeek']))} min")
 
     grand_total_km = float(merch_km["TotalKM"].sum()) if not merch_km.empty else 0.0
-    print(f"\n🚗 Total travel distance: {grand_total_km:.1f} km")
+    print(f"\n🚗 Total travel distance: {grand_total_km * to_unit:,.1f} {U}")
 
     needed_sched, needed_total, sched_min, total_min = compute_effort_based_merchandisers(sched, unsched, daily_capacity=args.daily_capacity, workdays=args.workdays, weeks=args.weeks, default_travel=args.default_travel)
     peak_day_need = compute_peak_day_merch_need(daily_totals=daily_totals, daily_capacity=args.daily_capacity)
@@ -1215,28 +1229,33 @@ def main():
         ])
     effort_df = pd.DataFrame(effort_rows)
 
+    # Report distances in the chosen unit (km output is unchanged: HopKM / DayKM / TotalKM, sheets DailyKM / Weekly_KM)
+    sched_out = (sched_sorted[existing] if not sched_sorted.empty else pd.DataFrame(columns=existing)).copy()
+    if "HopKM" in sched_out.columns:
+        sched_out["HopKM"] = pd.to_numeric(sched_out["HopKM"], errors="coerce") * to_unit
+        sched_out = sched_out.rename(columns={"HopKM": f"Hop{UL}"})
+    day_out = day_km.assign(DayKM=day_km["DayKM"] * to_unit).rename(columns={"DayKM": f"Day{UL}"})
+    merch_out = merch_km.assign(TotalKM=merch_km["TotalKM"] * to_unit).rename(columns={"TotalKM": f"Total{UL}"})
+    daily_sheet, weekly_sheet = f"Daily{UL}", f"Weekly_{UL}"
+
+    def _write_report(xw):
+        sched_out.to_excel(xw, index=False, sheet_name="Schedule")
+        (daily_totals.assign(UtilizationPct=(daily_totals["DailyMinutes"] / float(args.daily_capacity)) * 100.0).sort_values(["Merchandiser", "Day"])).to_excel(xw, index=False, sheet_name="Summary")
+        day_out.sort_values(["Merchandiser", "Day"]).to_excel(xw, index=False, sheet_name=daily_sheet)
+        merch_out.sort_values("Merchandiser").to_excel(xw, index=False, sheet_name=weekly_sheet)
+        workload_summary.sort_values("Merchandiser").to_excel(xw, index=False, sheet_name="Workload_Averages")
+        effort_df.to_excel(xw, index=False, sheet_name="Effort_Summary")
+        if unsched is not None and not unsched.empty:
+            unsched.to_excel(xw, index=False, sheet_name="Unscheduled")
+
     try:
         with pd.ExcelWriter(args.output, engine="xlsxwriter") as xw:
-            (sched_sorted[existing] if not sched_sorted.empty else pd.DataFrame(columns=existing)).to_excel(xw, index=False, sheet_name="Schedule")
-            (daily_totals.assign(UtilizationPct=(daily_totals["DailyMinutes"] / float(args.daily_capacity)) * 100.0).sort_values(["Merchandiser", "Day"])) .to_excel(xw, index=False, sheet_name="Summary")
-            day_km.sort_values(["Merchandiser", "Day"]).to_excel(xw, index=False, sheet_name="DailyKM")
-            merch_km.sort_values("Merchandiser").to_excel(xw, index=False, sheet_name="Weekly_KM")
-            workload_summary.sort_values("Merchandiser").to_excel(xw, index=False, sheet_name="Workload_Averages")
-            effort_df.to_excel(xw, index=False, sheet_name="Effort_Summary")
-            if unsched is not None and not unsched.empty:
-                unsched.to_excel(xw, index=False, sheet_name="Unscheduled")
+            _write_report(xw)
     except Exception:
         with pd.ExcelWriter(args.output) as xw:
-            (sched_sorted[existing] if not sched_sorted.empty else pd.DataFrame(columns=existing)).to_excel(xw, index=False, sheet_name="Schedule")
-            (daily_totals.assign(UtilizationPct=(daily_totals["DailyMinutes"] / float(args.daily_capacity)) * 100.0).sort_values(["Merchandiser", "Day"])) .to_excel(xw, index=False, sheet_name="Summary")
-            day_km.sort_values(["Merchandiser", "Day"]).to_excel(xw, index=False, sheet_name="DailyKM")
-            merch_km.sort_values("Merchandiser").to_excel(xw, index=False, sheet_name="Weekly_KM")
-            workload_summary.sort_values("Merchandiser").to_excel(xw, index=False, sheet_name="Workload_Averages")
-            effort_df.to_excel(xw, index=False, sheet_name="Effort_Summary")
-            if unsched is not None and not unsched.empty:
-                unsched.to_excel(xw, index=False, sheet_name="Unscheduled")
+            _write_report(xw)
 
-    print(f"\n📄 Schedule saved to {args.output} (sheets: Schedule, Summary, DailyKM, Weekly_KM, Workload_Averages, Effort_Summary" + (", Unscheduled" if unsched is not None and not unsched.empty else "") + ")")
+    print(f"\n📄 Schedule saved to {args.output} (sheets: Schedule, Summary, {daily_sheet}, {weekly_sheet}, Workload_Averages, Effort_Summary" + (", Unscheduled" if unsched is not None and not unsched.empty else "") + ")")
 
 
 if __name__ == "__main__":
