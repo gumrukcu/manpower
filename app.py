@@ -7,6 +7,7 @@ import pandas as pd
 import streamlit as st
 
 from map_view import render_map_tab
+from results_view import render_results_summary
 
 # ======================
 # Config & simple styles
@@ -276,14 +277,19 @@ with tab_generate:
                     xlsx_bytes = f.read()
                 st.session_state["last_xlsx_bytes"] = xlsx_bytes
                 st.session_state["last_units"] = units
+                st.session_state["last_log"] = "".join(lines)
 
     # Result stays available after any later interaction (not only right after Run)
     if st.session_state.get("last_xlsx_bytes"):
-        unit_tag = "Miles" if st.session_state.get("last_units") == "mi" else "KM"
-        st.success("Schedule generated. Open the **🗺️ Map** tab to explore it.")
-        st.download_button(f"⬇️ Download Excel (Schedule, Summary, Daily{unit_tag}, Weekly_{unit_tag})",
+        last_units = st.session_state.get("last_units", "km")
+        unit_tag = "Miles" if last_units == "mi" else "KM"
+        render_results_summary(st.session_state["last_xlsx_bytes"],
+                               st.session_state.get("last_log", ""), last_units)
+        d1, d2 = st.columns([1, 1.4])
+        d1.download_button(f"⬇️ Download Excel (Schedule, Summary, Daily{unit_tag}, Weekly_{unit_tag})",
                            data=st.session_state["last_xlsx_bytes"], file_name=DEFAULT_OUTPUT_NAME,
                            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+        d2.info("Open the **🗺️ Map** tab to see routes and coverage on the map.")
 
 # Map tab is filled after the Generate tab so a plan created in this run shows up immediately.
 with tab_map:
