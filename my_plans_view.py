@@ -123,6 +123,15 @@ def render_plan_picker() -> None:
         st.error(err)
 
 
+def _routing_label(params: dict) -> str:
+    """How distances were measured for a plan: road network (OSRM) or straight line."""
+    if str(params.get("road_engine", "none")).lower() == "osrm":
+        return "🛣️ Road (OSRM)"
+    if not params:
+        return "–"  # plan saved without settings
+    return "📏 Straight-line"
+
+
 def _plans_table(plans: list) -> pd.DataFrame:
     rows = []
     for p in plans:
@@ -131,6 +140,7 @@ def _plans_table(plans: list) -> pd.DataFrame:
         rows.append({
             "Name": p["name"],
             "Store list": p.get("input_filename") or "",
+            "Routing": _routing_label(p.get("params") or {}),
             "Created": _fmt_time(p["created_at"]),
             "Visits": f'{s.get("scheduled", 0):,} / {s.get("required", 0):,}',
             "Coverage": s.get("coverage_pct"),
@@ -200,7 +210,8 @@ def render_my_plans() -> None:
 
     st.markdown(f"### {row['name']}")
     st.caption(f"Created {_fmt_time(row['created_at'])}"
-               + (f" · store list **{row['input_filename']}**" if row.get("input_filename") else ""))
+               + (f" · store list **{row['input_filename']}**" if row.get("input_filename") else "")
+               + f" · distances: **{_routing_label(row.get('params') or {})}**")
 
     b1, b2, b3, b4, b5 = st.columns(5)
     if b1.button("🗺️ Open on map", type="primary", use_container_width=True, key=f"open_{row['id']}"):
