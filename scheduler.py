@@ -131,8 +131,94 @@ def _osrm_distance_km_cached(lat1, lon1, lat2, lon2, base_url: str) -> float:
     return float("nan")
 
 
+# ---- OSRM distance table, fetched once before planning ----
+# Planning needs thousands of store-to-store distances. Asking OSRM for each pair separately
+# (one HTTP request per pair) is very slow, so we fetch the whole store x store table up front
+# with OSRM's /table service in blocks, and planning only looks distances up.
+_ROAD_INDEX: Optional[Dict[Tuple[float, float], int]] = None   # (lat, lon) rounded -> row/col
+_ROAD_MATRIX: Optional[np.ndarray] = None                       # km, NaN where OSRM had no route
+_ROAD_MISSES = 0                                                # store pairs without a road distance
+
+
+def build_osrm_matrix(points: List[Tuple[float, float]], base_url: str, *, block: int = 50,
+                      pause: Optional[float] = None, retries: int = 3, timeout: float = 30.0) -> Dict[str, Any]:
+    """Fetch road distances between all given points with OSRM /table, `block` x `block` per request
+    (at most 2*block coordinates per request, within the public server's limit of 100).
+    Stores the result for road_distance_km(). Returns stats for the log."""
+    global _ROAD_INDEX, _ROAD_MATRIX, _ROAD_MISSES
+    import time
+    import requests
+
+    uniq = list(dict.fromkeys((_round5(la), _round5(lo)) for la, lo in points))
+    n = len(uniq)
+    _ROAD_INDEX = {p: i for i, p in enumerate(uniq)}
+    _ROAD_MATRIX = np.full((n, n), np.nan, dtype=np.float32)
+    np.fill_diagonal(_ROAD_MATRIX, 0.0)
+    _ROAD_MISSES = 0
+    if pause is None:  # be polite to the free public demo server (about 1 request per second)
+        pause = 1.0 if "router.project-osrm.org" in base_url else 0.0
+
+    blocks = [list(range(s, min(s + block, n))) for s in range(0, n, block)]
+    requests_made = failed = succeeded = 0
+    t0 = time.time()
+    for src in blocks:
+        for dst in blocks:
+            idxs = list(dict.fromkeys(src + dst))          # unique coords used in this request
+            pos = {g: k for k, g in enumerate(idxs)}
+            coords = ";".join(f"{uniq[g][1]},{uniq[g][0]}" for g in idxs)  # OSRM wants lon,lat
+            params = {"sources": ";".join(str(pos[g]) for g in src),
+                      "destinations": ";".join(str(pos[g]) for g in dst),
+                      "annotations": "distance"}
+            url = f"{base_url.rstrip('/')}/table/v1/driving/{coords}"
+            dist = None
+            for attempt in range(retries):
+                if requests_made and pause:
+                    time.sleep(pause)
+                requests_made += 1
+                try:
+                    r = requests.get(url, params=params, timeout=timeout)
+                    if r.status_code == 429:                # rate limited: wait and retry
+                        time.sleep(2 ** attempt)
+                        continue
+                    r.raise_for_status()
+                    body = r.json()
+                    if body.get("code") == "Ok" and body.get("distances") is not None:
+                        dist = body["distances"]
+                        break
+                except Exception:
+                    time.sleep(2 ** attempt)
+            if dist is None:
+                failed += 1
+                if succeeded == 0:
+                    # not a single block has worked: the server is unreachable, so stop waiting
+                    return {"points": n, "requests": requests_made, "failed_blocks": len(blocks) ** 2,
+                            "missing_pairs": int(np.isnan(_ROAD_MATRIX).sum()), "seconds": time.time() - t0}
+                continue
+            succeeded += 1
+            for a, gi in enumerate(src):
+                row = dist[a]
+                for b, gj in enumerate(dst):
+                    if row[b] is not None:
+                        _ROAD_MATRIX[gi, gj] = float(row[b]) / 1000.0
+    return {"points": n, "requests": requests_made, "failed_blocks": failed,
+            "missing_pairs": int(np.isnan(_ROAD_MATRIX).sum()), "seconds": time.time() - t0}
+
+
 def road_distance_km(lat1, lon1, lat2, lon2, engine: Optional[str], base_url: Optional[str]) -> Optional[float]:
+    global _ROAD_MISSES
     if engine == "osrm" and base_url:
+        if _ROAD_MATRIX is not None:
+            i = _ROAD_INDEX.get((_round5(lat1), _round5(lon1)))
+            j = _ROAD_INDEX.get((_round5(lat2), _round5(lon2)))
+            if i is None or j is None:
+                # not a store pair (e.g. the centroid used to pick a route's first stop):
+                # straight-line distance is fine there, and avoids a slow single request
+                return None
+            km = float(_ROAD_MATRIX[i, j])
+            if math.isnan(km):
+                _ROAD_MISSES += 1   # OSRM had no route for this pair -> straight-line fallback
+                return None
+            return km
         km = _osrm_distance_km_cached(_round5(lat1), _round5(lon1), _round5(lat2), _round5(lon2), base_url)
         if not math.isnan(km):
             return km
@@ -1102,6 +1188,14 @@ def main():
 
     df = load_and_prepare_data(args.input, clusters_override=args.clusters, cluster_mode=args.cluster_mode, cluster_radius_km=args.cluster_radius_km, distance_model=args.distance_model, seed=args.seed)
 
+    if args.road_engine == "osrm" and args.router_url:
+        pts = df[["Lat", "Long"]].dropna().astype(float).itertuples(index=False, name=None)
+        print(f"🛣️ Fetching road distances from OSRM ({args.router_url}) ...", flush=True)
+        st_ = build_osrm_matrix(list(pts), args.router_url)
+        print(f"🛣️ Road distance table: {st_['points']} locations, {st_['requests']} requests, "
+              f"{st_['seconds']:.1f}s" + (f", ⚠️ {st_['failed_blocks']} block(s) failed" if st_['failed_blocks'] else ""),
+              flush=True)
+
     sched, unsched, reason_totals = schedule_with_constraints(
         df,
         weeks=args.weeks,
@@ -1194,6 +1288,11 @@ def main():
 
     grand_total_km = float(merch_km["TotalKM"].sum()) if not merch_km.empty else 0.0
     print(f"\n🚗 Total travel distance: {grand_total_km * to_unit:,.1f} {U}")
+    if args.road_engine == "osrm" and _ROAD_MATRIX is not None:
+        if _ROAD_MISSES:
+            print(f"⚠️ {_ROAD_MISSES} distance lookups had no road route from OSRM; straight-line distance was used for those.")
+        else:
+            print("🛣️ All store-to-store distances used road distances from OSRM.")
 
     needed_sched, needed_total, sched_min, total_min = compute_effort_based_merchandisers(sched, unsched, daily_capacity=args.daily_capacity, workdays=args.workdays, weeks=args.weeks, default_travel=args.default_travel)
     peak_day_need = compute_peak_day_merch_need(daily_totals=daily_totals, daily_capacity=args.daily_capacity)
