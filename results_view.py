@@ -19,6 +19,8 @@ REASON_LABELS = {
     "missing_gps": "Missing GPS (Lat/Long)",
     "visit duration > daily_capacity": "Single visit longer than a workday",
     "no_slot_found": "No suitable day found",
+    "visit_spacing": "Visits of the store would be too close together in the week",
+    "more_visits_per_week_than_workdays": "More visits per week than workdays",
 }
 
 
@@ -101,6 +103,12 @@ def render_results_summary(xlsx_bytes: bytes, log_text: str = "", units: str = "
         parts.append(f"{over_days} workday(s) exceed the {capacity:.0f}-minute capacity,")
     parts.append(f"and merchandisers are **{avg_util:.0f}% utilized** on average.")
     st.markdown(" ".join(parts))
+    skipped = sheets.get("Skipped_Rows")
+    if skipped is not None and not skipped.empty:
+        rows = ", ".join(str(r) for r in skipped.get("Excel row", pd.Series(dtype=int)).tolist()[:10])
+        st.warning(f"⚠️ {len(skipped)} row(s) of your Excel were skipped because the duration or frequency is "
+                   f"missing (Excel row {rows}{' …' if len(skipped) > 10 else ''}). They're listed in the "
+                   f"**Skipped_Rows** sheet of the downloaded Excel.")
 
     c = st.columns(5)
     c[0].metric("Visit coverage", f"{coverage:.0f}%", f"{scheduled:,} / {required:,} visits",
