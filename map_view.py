@@ -296,7 +296,12 @@ def render_map_tab(xlsx_bytes: Optional[bytes]):
     day_labels = {d: (d.split("-")[1] if week_n is not None else d.replace("Week", "W").replace("-", " ")) for d in day_options}
     day = f2.selectbox("Day", [ALL] + day_options, format_func=lambda d: "All days" if d == ALL else day_labels[d])
     merch_sel = f3.multiselect("Merchandisers", all_merchs, placeholder="All merchandisers")
-    search = f4.text_input("Find a store", placeholder="Store name…")
+    # Searchable dropdown: type to filter, pick one or more stores. Label is "Store · City"
+    # so same-named stores in different cities stay distinct.
+    store_keys = sorted(sched[["Store", "City"]].drop_duplicates().itertuples(index=False, name=None),
+                        key=lambda sc: (sc[0].lower(), sc[1].lower()))
+    store_sel = f4.multiselect("Stores", store_keys, format_func=lambda sc: f"{sc[0]} · {sc[1]}",
+                               placeholder="All stores (type to search)")
 
     g1, g2, g3, g4 = st.columns([1.6, 1.6, 1, 1])
     city_sel = g1.multiselect("City", sorted(sched["City"].unique()), placeholder="All cities")
@@ -312,8 +317,9 @@ def render_map_tab(xlsx_bytes: Optional[bytes]):
         df = df[df["City"].isin(city_sel)]
     if cluster_sel:
         df = df[df["Cluster"].isin(cluster_sel)]
-    if search.strip():
-        df = df[df["Store"].str.contains(search.strip(), case=False, regex=False)]
+    if store_sel:
+        keys = set(store_sel)
+        df = df[[k in keys for k in zip(df["Store"], df["City"])]]
 
     if df.empty:
         st.warning("No visits match these filters.")
