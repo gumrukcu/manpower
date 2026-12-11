@@ -105,6 +105,9 @@ def build_cli_args(params: dict):
 
     # NEW: Road distance (land) options
     add_flag("--road_engine", params["road_engine"])  # none | osrm
+    add_flag("--home_base", params.get("home_base", "none"))  # none | area
+    if params.get("home_base") == "area":
+        add_flag("--area_km", params.get("area_km"))
     if params["road_engine"] != "none":
         add_flag("--router_url", params["router_url"])  # only when using OSRM
 
@@ -249,6 +252,19 @@ with tab_generate:
         road_engine = st.selectbox("Road engine", options=["none","osrm"], index=0)
         router_url = st.text_input("OSRM base URL", value="https://router.project-osrm.org")
 
+        st.divider(); st.subheader("Home base")
+        home_choice = st.selectbox(
+            "Merchandiser home base", options=["Auto per area", "None"], index=0,
+            help="Auto per area: nearby cities are grouped into areas; every merchandiser works in one area and "
+                 "starts and ends the day at its base (the area's most central store), and the drive from and back "
+                 "to the base counts as travel. A store too far for a daily trip gets a merchandiser based there. "
+                 "None: days start at the first store and end at the last one (no home trips).")
+        home_base = "area" if home_choice == "Auto per area" else "none"
+        area_km = st.number_input(
+            f"Area size: group cities within ({dist_label})", min_value=1.0, max_value=1000.0,
+            value=37.0 if units == "mi" else 60.0, disabled=home_base != "area",
+            help="Cities whose centres are within this distance of each other form one area.")
+
         st.divider(); st.subheader("Advanced")
         cache_precision = st.slider("Haversine cache precision (decimals)", 0, 7, 5)
         verbose = st.checkbox("Verbose console logs", value=True)
@@ -283,6 +299,7 @@ with tab_generate:
                 merge_utilization_threshold=merge_utilization_threshold, merge_cross_cluster=merge_cross_cluster,
                 # Road distance
                 road_engine=road_engine, router_url=router_url,
+                home_base=home_base, area_km=area_km,
                 cache_precision=cache_precision, verbose=verbose,
                 compress_days=compress_days,
             )

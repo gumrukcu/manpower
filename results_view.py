@@ -123,12 +123,16 @@ def render_results_summary(xlsx_bytes: bytes, log_text: str = "", units: str = "
         st.markdown("##### Workload per merchandiser")
         if not sched.empty:
             hop_col = next((x for x in ("HopMiles", "HopKM") if x in sched.columns), None)
-            w = sched.groupby("Merchandiser").agg(
-                Visits=("Store", "size"),
-                Stores=("Store", "nunique"),
-                Days=("Day", "nunique"),
-                Distance=(hop_col, "sum") if hop_col else ("Store", "size"),
-            ).reset_index()
+            ret_col = next((x for x in ("ReturnMiles", "ReturnKM") if x in sched.columns), None)
+            sched = sched.assign(_dist=(pd.to_numeric(sched[hop_col], errors="coerce").fillna(0.0) if hop_col else 0.0)
+                                 + (pd.to_numeric(sched[ret_col], errors="coerce").fillna(0.0) if ret_col else 0.0))
+            agg = dict(Visits=("Store", "size"), Stores=("Store", "nunique"), Days=("Day", "nunique"),
+                       Distance=("_dist", "sum"))
+            if "Area" in sched.columns:   # home-base plans
+                agg["Area"] = ("Area", "first")
+            w = sched.groupby("Merchandiser").agg(**agg).reset_index()
+            if "Area" in w.columns:
+                w = w[["Merchandiser", "Area"] + [c for c in w.columns if c not in ("Merchandiser", "Area")]]
             if not summary.empty:
                 us = summary.groupby("Merchandiser").agg(AvgMin=("DailyMinutes", "mean"),
                                                          Util=("UtilizationPct", "mean")).reset_index()

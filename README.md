@@ -91,6 +91,20 @@ The output Excel file contains 4 sheets:
 
 ---
 
+## Home base (areas)
+**Merchandiser home base → Auto per area** (the default in the web app; `--home_base area` in the CLI) makes travel realistic:
+- **Areas:** cities whose centres are within the **Area size** (default 60 km / 37 mi; `--area_km`) are grouped into one area, e.g. Gaziantep + Kilis.
+- **One area per merchandiser:** a merchandiser only serves stores in their own area. Merchandisers are named after the area: `Gaziantep-1`, `Gaziantep-2`, …
+- **Home base:** each area's base is its most central store, so it's a real, reachable place. Every day starts and ends there.
+- **Home trips count:** the drive from the base to the first store and the drive back after the last store are part of the day's travel time and distance. They're included in the capacity check, utilization and km totals.
+- **Far-away stores:** if a store is too far for any merchandiser in its area to reach and come back within a day, a new merchandiser is based at that store (e.g. in Anamur, 170 km from Mersin). The log names these.
+- **Output:** the Schedule sheet gets `Area`, `ReturnTravel`, `ReturnKM`/`ReturnMiles`, `BaseLat` and `BaseLong`. The first stop's `HopKM` and `ActualTravel` are the drive from the base. On the map, bases show as 🏠 and home trips as dashed lines. The itinerary shows **Drive home** and **Back at base**.
+
+Choose **None** to plan as before: days start at the first store and end at the last one.
+Home bases are not used together with a fixed merchandiser pool (`--merch_count` / `--merch_names`).
+
+---
+
 ## Map view (web app)
 After you run the scheduler, open the **🗺️ Map** tab. You can also load a schedule Excel you generated earlier with **Load a schedule file**.
 
