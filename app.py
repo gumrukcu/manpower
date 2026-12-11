@@ -6,8 +6,11 @@ import os, io, sys, tempfile, subprocess
 import pandas as pd
 import streamlit as st
 
+from datetime import datetime, timezone
+
 from map_view import render_map_tab
-from results_view import render_results_summary
+from results_view import compute_summary, render_results_summary
+from user_auth import accounts_enabled, render_user_badge, require_login
 
 # ======================
 # Config & simple styles
@@ -119,13 +122,29 @@ def build_cli_args(params: dict):
 # -------------
 st.set_page_config(page_title=PAGE_TITLE, page_icon=PAGE_ICON, layout="wide")
 st.markdown(CSS, unsafe_allow_html=True)
+
+# Accounts: with Supabase configured, everyone must log in and plans are saved per user.
+# Without it (local mode) the app works as before and nothing is saved.
+user = require_login()
+if user:
+    render_user_badge(user)
+flash = st.session_state.pop("flash", None)
+if flash:
+    st.toast(flash)
+
 st.markdown(
     '<div class="title"><h1>Smart Merchandiser Planner <span class="pill">web UI</span></h1>'
     '<p class="small-muted">Upload your Excel, configure options, generate the plan — then explore it in the Map tab.</p></div>',
     unsafe_allow_html=True
 )
+if not accounts_enabled():
+    st.caption("Local mode: accounts are not configured, so plans are not saved.")
 
-tab_generate, tab_map = st.tabs(["📅 Generate plan", "🗺️ Map"])
+if user:
+    tab_plans, tab_generate, tab_map = st.tabs(["📁 My plans", "📅 Generate plan", "🗺️ Map"])
+else:
+    tab_plans = None
+    tab_generate, tab_map = st.tabs(["📅 Generate plan", "🗺️ Map"])
 
 with tab_generate:
     col1, col2 = st.columns([1.4, 1])
@@ -135,6 +154,16 @@ with tab_generate:
             help="Required columns: City, Store Name, Estimated Minutes per Store, Frequency. Optional: Lat, Long, Cluster, Frequency Period."
         )
         st.caption("Tip: Use a 'Frequency Period' column (week/month) for per-row overrides. Otherwise choose it in the sidebar.")
+        plan_name = ""
+        if user:
+            # Suggest a name when a (new) file is uploaded; afterwards keep what the user typed.
+            src = uploaded.name if uploaded is not None else ""
+            if st.session_state.get("plan_name_src") != src or "plan_name_input" not in st.session_state:
+                st.session_state["plan_name_input"] = (f"{os.path.splitext(src)[0]} · " if src else "Plan · ") + \
+                    datetime.now(timezone.utc).strftime("%b %d, %Y %H:%M")
+                st.session_state["plan_name_src"] = src
+            plan_name = st.text_input("Plan name", key="plan_name_input", max_chars=200,
+                                      help="The plan is saved under this name in 📁 My plans when you run it.")
 
     with st.sidebar:
         st.header("Parameters")
@@ -278,11 +307,35 @@ with tab_generate:
                 st.session_state["last_xlsx_bytes"] = xlsx_bytes
                 st.session_state["last_units"] = units
                 st.session_state["last_log"] = "".join(lines)
+                st.session_state.pop("plan_current", None)
+
+                if user:  # save automatically to My plans
+                    import plans_db
+                    saved_params = {k: v for k, v in params.items() if k not in ("input_path", "output_path")}
+                    try:
+                        saved = plans_db.save_plan(
+                            name=plan_name or "Untitled plan", units=units, params=saved_params,
+                            summary=compute_summary(xlsx_bytes, units), input_filename=uploaded.name,
+                            input_bytes=uploaded.getvalue(), output_bytes=xlsx_bytes,
+                            log_text=st.session_state["last_log"])
+                        st.session_state["plan_current"] = {"id": saved["id"], "name": saved["name"]}
+                        st.session_state.pop("myplans_cache", None)
+                    except plans_db.SessionExpired:
+                        st.session_state["plan_save_error"] = ("Your session expired, so this plan wasn't saved. "
+                                                               "Download the Excel below, then log in again.")
+                    except Exception as e:
+                        st.session_state["plan_save_error"] = f"The plan was created but couldn't be saved: {e}"
 
     # Result stays available after any later interaction (not only right after Run)
+    save_error = st.session_state.pop("plan_save_error", None)
+    if save_error:
+        st.warning(save_error)
     if st.session_state.get("last_xlsx_bytes"):
         last_units = st.session_state.get("last_units", "km")
         unit_tag = "Miles" if last_units == "mi" else "KM"
+        current = st.session_state.get("plan_current")
+        if current:
+            st.success(f"Saved in 📁 My plans as **{current['name']}**.")
         render_results_summary(st.session_state["last_xlsx_bytes"],
                                st.session_state.get("last_log", ""), last_units)
         d1, d2 = st.columns([1, 1.4])
@@ -294,3 +347,9 @@ with tab_generate:
 # Map tab is filled after the Generate tab so a plan created in this run shows up immediately.
 with tab_map:
     render_map_tab(st.session_state.get("last_xlsx_bytes"))
+
+# My plans is filled last so a plan saved in this run is already in the list.
+if tab_plans is not None:
+    with tab_plans:
+        from my_plans_view import render_my_plans
+        render_my_plans()
