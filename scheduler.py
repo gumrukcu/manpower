@@ -567,30 +567,15 @@ def schedule_with_constraints(
     day_to_index = {d: i for i, d in enumerate(days)}
 
     # ===== Even-distribution helpers =====
-    def even_weeks(n_visits: int, n_weeks: int) -> List[int]:
+    def even_weeks(n_visits: int, n_weeks: int, phase: float = 0.0) -> List[int]:
+        """Weeks (1-based) for a monthly store's visits, evenly spaced over the plan, counting across the
+        end of the plan into the next period (e.g. 2 visits in 4 weeks -> weeks 1+3 or 2+4, always
+        2 weeks apart). phase (0..1, from the store name) shifts the start so stores are spread over
+        all weeks instead of piling onto the same ones."""
         if n_visits <= 0 or n_weeks <= 0:
             return []
-        anchors = np.linspace(0, n_weeks - 1, num=n_visits, endpoint=True)
-        weeks_list = [int(round(a)) + 1 for a in anchors]
-        weeks_list = [min(max(1, w), n_weeks) for w in weeks_list]
-        if n_visits <= n_weeks:
-            used, out = set(), []
-            for w in weeks_list:
-                if w not in used:
-                    out.append(w); used.add(w); continue
-                # nearest free week
-                best = None
-                for d in range(1, n_weeks):
-                    for s in (-1, 1):
-                        cand = w + s * d
-                        if 1 <= cand <= n_weeks and cand not in used:
-                            best = cand; break
-                    if best is not None:
-                        break
-                out.append(best if best is not None else w)
-                used.add(out[-1])
-            weeks_list = out
-        return weeks_list
+        step = n_weeks / float(n_visits)
+        return [min(n_weeks, int(math.floor(phase * step + i * step + 1e-9)) + 1) for i in range(n_visits)]
 
     def split_even(n: int, slots: int) -> List[int]:
         if slots <= 0:
@@ -667,7 +652,15 @@ def schedule_with_constraints(
             if any(o == idx for o in store_idx):
                 return (False, 0.0, "duplicate_same_day")
             patterns = v.get("Patterns")
-            if patterns:
+            week_pats = v.get("WeekPatterns")
+            if week_pats:
+                # monthly: one visit per week, same weekday each time, weeks evenly spaced over the plan
+                weeks_used = [o // workdays for o in store_idx] + [idx // workdays]
+                wds_used = {o % workdays for o in store_idx} | {idx % workdays}
+                if (len(wds_used) > 1 or len(set(weeks_used)) < len(weeks_used)
+                        or not any(set(weeks_used) <= p for p in week_pats)):
+                    return (False, 0.0, "visit_spacing")
+            elif patterns:
                 # same weekdays every week, chosen from the evenly spaced patterns (see even_weekday_patterns)
                 used = {o % workdays for o in store_idx} | {idx % workdays}
                 if not any(used <= p for p in patterns):
@@ -739,11 +732,54 @@ def schedule_with_constraints(
 
             return (True, tmin, None)
 
+        # A store with fixed, evenly spaced days (all its visits together): try every allowed combination
+        # as a whole, the busiest days first, so one full day doesn't block a combination that would fit.
+        #  - weekly (Patterns): the same weekday pattern in every week it is visited
+        #  - monthly (WeekPatterns): evenly spaced weeks, always on the same weekday
+        cands: List[List[str]] = []
+        if len(visits) > 1 and not store_idx:
+            if all(v.get("WeekPatterns") for v in visits):
+                cands = [[days[w * workdays + wd] for w in sorted(p)]
+                         for p in visits[0]["WeekPatterns"] for wd in range(workdays)]
+            elif all(v.get("Patterns") for v in visits):
+                wk_of = [v["PreferredDaysOrdered"][0].split("-")[0] for v in visits]
+                for p in visits[0]["Patterns"]:
+                    wds, labs, k = sorted(p), [], Counter()
+                    for w in wk_of:
+                        labs.append(f"{w}-{day_names[wds[k[w]]]}" if k[w] < len(wds) else "")
+                        k[w] += 1
+                    cands.append(labs)
+            cands = [c for c in cands if len(c) == len(visits) and all(d in shadow for d in c)]
+        if cands:
+            order = {d: i for i, d in enumerate(visits[0]["PreferredDaysOrdered"])}
+            cands.sort(key=lambda labs: (-sum(shadow[d]["total"] for d in labs), order.get(labs[0], len(order))))
+            for labs in cands:
+                saved = {d: (shadow[d]["total"], shadow[d]["last_lat"], shadow[d]["last_lon"],
+                             set(shadow[d]["stores"])) for d in labs}
+                trial: List[Tuple[Optional[str], Any]] = []
+                for v, dlab in zip(visits, labs):
+                    ok, tmin, _why = _can(dlab, v)
+                    if not ok:
+                        break
+                    slot = shadow[dlab]
+                    slot["total"] += v["Duration"] + tmin
+                    if pd.notna(v["Lat"]) and pd.notna(v["Long"]):
+                        slot["last_lat"], slot["last_lon"] = float(v["Lat"]), float(v["Long"])
+                    slot["stores"].add((v["Store"], v["City"]))
+                    store_idx.append(day_to_index[dlab])
+                    trial.append((dlab, tmin))
+                if len(trial) == len(visits):
+                    return trial
+                for d, (tot, la, lo, sts) in saved.items():   # undo this combination
+                    shadow[d].update(total=tot, last_lat=la, last_lon=lo, stores=sts)
+                del store_idx[len(store_idx) - len(trial):]
+            # nothing fits completely: fall through (partial mode places what fits; reasons are counted)
+
         placements: List[Tuple[Optional[str], Any]] = []
         placed_any = False
 
         for v in visits:
-            # a visit may only go on a day of its own week (PreferredDaysOrdered); no fallback to other weeks
+            # a visit may only go on its allowed days (PreferredDaysOrdered: its own week; monthly stores: any week of an evenly spaced pattern)
             lst = v.get("PreferredDaysOrdered") or []
             placed = False
             local_fail_reasons = Counter()
@@ -787,18 +823,29 @@ def schedule_with_constraints(
             is_month = (str(row.get("_FreqPeriod", "week")).lower() == "month")
 
             if is_month:
-                target_weeks = even_weeks(total_v, weeks)
+                target_weeks = even_weeks(total_v, weeks, phase=(_stable_id(store_key + '|weeks') % 997) / 997.0)
                 per_week_n = Counter(target_weeks)
                 base_rot = _stable_id(store_key) % workdays
+                # At most one visit a week: the planner picks the weeks itself, from the evenly spaced
+                # week patterns (WeekPatterns), always on the same weekday. The days are ordered from the
+                # store's own starting week and weekday, which only breaks ties between equally busy days.
+                flex = keep_store_together and 1 < weeks and total_v <= weeks   # split mode: fixed weeks (below)
+                week_pats = [frozenset(p) for p in even_weekday_patterns(total_v, weeks)] if flex else None
+                if flex:
+                    w0 = target_weeks[0] - 1
+                    wk_order = list(range(w0, weeks)) + list(range(0, w0))
+                    all_days = [f"Week{w + 1}-{d}" for w in wk_order
+                                for d in (day_names[base_rot:] + day_names[:base_rot])]
                 for i, wk in enumerate(target_weeks):
                     day_order = day_names[base_rot:] + day_names[:base_rot]
                     start = (i * (workdays // max(1, len(target_weeks)))) % workdays
                     week_days = [f"Week{wk}-{d}" for d in (day_order[start:] + day_order[:start])]
                     tasks_by_store[(store_name, city_name)].append({
+                        "WeekPatterns": week_pats, "FixedWeekDays": week_days,
                         "Store": store_name, "City": city_name, "Cluster": int(cluster_id),
                         "Duration": float(row["Estimated Duration In a store"]),
                         "Lat": row.get("Lat", np.nan), "Long": row.get("Long", np.nan),
-                        "PreferredDaysOrdered": week_days, "Monthly": True, "TotalV": total_v,
+                        "PreferredDaysOrdered": all_days if flex else week_days, "Monthly": True, "TotalV": total_v,
                         "Area": row.get("Area") if area_bases else None,
                         "MinGap": max(1, workdays // per_week_n[wk]),
                         "TooMany": per_week_n[wk] > workdays,
@@ -829,6 +876,14 @@ def schedule_with_constraints(
         # If the store has the same number of visits in every week it is visited, it keeps the same
         # weekdays every week, spaced evenly across weekends (Patterns); otherwise MinGap applies.
         for _tasks in tasks_by_store.values():
+            if any(t.get("WeekPatterns") for t in _tasks):
+                if all(t.get("WeekPatterns") for t in _tasks) and len(_tasks) <= weeks:
+                    for t in _tasks:   # flexible monthly store: checked by WeekPatterns in _can
+                        t["MinGap"], t["TooMany"], t["Patterns"] = 1, False, None
+                    continue
+                for t in _tasks:       # same store also listed with other visits: use the fixed weeks
+                    t["WeekPatterns"] = None
+                    t["PreferredDaysOrdered"] = t["FixedWeekDays"]
             _per_week = Counter(t["PreferredDaysOrdered"][0].split("-")[0] for t in _tasks)
             _counts = set(_per_week.values())
             _patterns = (even_weekday_patterns(next(iter(_counts)), workdays)

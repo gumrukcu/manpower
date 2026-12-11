@@ -128,6 +128,17 @@ def _render_steps(s: dict):
 
 
 # ---------- 2. rules with the current settings ----------
+def _monthly_example(weeks: int, s: dict) -> str:
+    """e.g. ' (2×/month in 4 weeks = 2 visits: weeks 1 + 3 or 2 + 4)'."""
+    mw = float(s.get("month_weeks") or 4.345)
+    n = int(round(2 * weeks / mw))
+    if n < 2 or n > weeks:
+        return ""
+    pats = [" + ".join(str(w + 1) for w in sorted(p)) for p in even_weekday_patterns(n, weeks)]
+    shown = " or ".join(pats[:3]) + (" …" if len(pats) > 3 else "")
+    return f" (2×/month in {weeks} weeks = {n} visits: weeks {shown})"
+
+
 def _render_rules(s: dict):
     u, sp = s["dist_label"], s["speed_label"]
     home_on = s["home_base"] == "area"
@@ -168,7 +179,8 @@ def _render_rules(s: dict):
         ("📆 Visit spacing",
          "A store is never visited twice on one day. A store with the same number of visits every week keeps the "
          "**same weekdays every week**, chosen so the gaps between visits are as even as possible, counting across "
-         "the weekend. Allowed weekdays with your settings are in the table below."),
+         "the weekend. Allowed weekdays with your settings are in the table below. **Monthly** stores get at most "
+         "one visit a week, on the same weekday, in **evenly spaced weeks**" + _monthly_example(weeks, s) + "."),
         ("🏪 Store and merchandiser",
          "All visits to a store are done by **the same merchandiser**." if s["keep_store_together"] else
          "A store's visits **may be shared** between merchandisers."),
@@ -218,7 +230,7 @@ def _render_rules(s: dict):
                                 "Not allowed (too uneven)": st.column_config.TextColumn(width="medium")})
     if wd < 7:
         st.caption(f"Stores with more than {wd} visits a week can't all fit; the extra visits are listed as unscheduled. "
-                   "Stores whose weekly count varies (e.g. 1.5×/week) or monthly stores keep same-week visits apart, "
+                   "Stores whose weekly count varies (e.g. 1.5×/week) keep same-week visits apart, "
                    "but their weekdays can change between weeks.")
 
 
