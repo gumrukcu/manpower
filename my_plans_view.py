@@ -41,6 +41,88 @@ def open_plan(row: dict, output_bytes: bytes) -> None:
     st.session_state["plan_current"] = {"id": row["id"], "name": row["name"]}
 
 
+# ---------- small caches (per browser session) ----------
+_LIST_TTL_SECONDS = 60
+
+
+def get_plans_list() -> list:
+    """The user's plans (without files). Cached briefly so map filters don't hit the database each time."""
+    cached = st.session_state.get("myplans_list")
+    now = datetime.now().timestamp()
+    if cached and now - cached[0] < _LIST_TTL_SECONDS:
+        return cached[1]
+    plans = plans_db.list_plans()
+    st.session_state["myplans_list"] = (now, plans)
+    return plans
+
+
+def invalidate_plans_list() -> None:
+    st.session_state.pop("myplans_list", None)
+
+
+def load_plan_cached(plan_id: str):
+    cache = st.session_state.setdefault("myplans_cache", {})
+    if plan_id not in cache:
+        cache[plan_id] = plans_db.load_plan(plan_id)
+    return cache[plan_id]
+
+
+# ---------- plan picker on the Map tab ----------
+_PICK_KEY = "plan_map_pick"
+_UNSAVED = "__unsaved__"
+_NONE = "__none__"
+
+
+def _on_map_pick() -> None:
+    pid = st.session_state.get(_PICK_KEY)
+    if pid in (None, _UNSAVED, _NONE):
+        return
+    try:
+        row, _inp, out = load_plan_cached(pid)
+        open_plan(row, out)
+    except plans_db.SessionExpired:
+        logout("Your session expired. Please log in again.")
+    except Exception as e:
+        st.session_state["plan_pick_error"] = f"Couldn't load this plan: {e}"
+
+
+def render_plan_picker() -> None:
+    """'Plan' dropdown at the top of the Map tab: show any saved plan on the map."""
+    try:
+        plans = get_plans_list()
+    except plans_db.SessionExpired:
+        _session_expired()
+    except Exception as e:
+        st.warning(f"Couldn't load your saved plans: {e}")
+        return
+    if not plans:
+        return
+
+    names = {p["id"]: f'{p["name"]}  ·  {_fmt_time(p["created_at"])}' for p in plans}
+    current = st.session_state.get("plan_current")
+    options = []
+    if current and current["id"] in names:
+        wanted = current["id"]
+    elif st.session_state.get("last_xlsx_bytes"):
+        options.append(_UNSAVED)          # a plan run in this session that isn't saved
+        wanted = _UNSAVED
+    else:
+        options.append(_NONE)
+        wanted = _NONE
+    options += [p["id"] for p in plans]
+
+    # keep the dropdown in step with whatever plan is current (e.g. after a new run or Open)
+    if st.session_state.get(_PICK_KEY) != wanted:
+        st.session_state[_PICK_KEY] = wanted
+
+    labels = {_UNSAVED: "Latest run (not saved)", _NONE: "— Choose a saved plan —", **names}
+    st.selectbox("Plan", options, key=_PICK_KEY, format_func=lambda o: labels.get(o, o),
+                 on_change=_on_map_pick, help="Pick any of your saved plans to see it on the map.")
+    err = st.session_state.pop("plan_pick_error", None)
+    if err:
+        st.error(err)
+
+
 def _plans_table(plans: list) -> pd.DataFrame:
     rows = []
     for p in plans:
@@ -61,7 +143,7 @@ def _plans_table(plans: list) -> pd.DataFrame:
 
 def render_my_plans() -> None:
     try:
-        plans = plans_db.list_plans()
+        plans = get_plans_list()
     except plans_db.SessionExpired:
         _session_expired()
     except Exception as e:
@@ -121,7 +203,7 @@ def render_my_plans() -> None:
                + (f" · store list **{row['input_filename']}**" if row.get("input_filename") else ""))
 
     b1, b2, b3, b4, b5 = st.columns(5)
-    if b1.button("📂 Open", type="primary", use_container_width=True, key=f"open_{row['id']}"):
+    if b1.button("🗺️ Open on map", type="primary", use_container_width=True, key=f"open_{row['id']}"):
         open_plan(row, output_bytes)
         # rerun so the Generate and Map tabs (drawn earlier on the page) show this plan too
         st.session_state["flash"] = f"Opened “{row['name']}”. You can see it on the 🗺️ Map tab."
@@ -140,6 +222,7 @@ def render_my_plans() -> None:
             try:
                 plans_db.rename_plan(row["id"], new_name)
                 cache.pop(row["id"], None)
+                invalidate_plans_list()
                 cur = st.session_state.get("plan_current")
                 if cur and cur["id"] == row["id"]:
                     cur["name"] = new_name.strip()
@@ -154,6 +237,7 @@ def render_my_plans() -> None:
             try:
                 plans_db.delete_plan(row["id"])
                 cache.pop(row["id"], None)
+                invalidate_plans_list()
                 cur = st.session_state.get("plan_current")
                 if cur and cur["id"] == row["id"]:
                     for k in ("plan_current", "last_xlsx_bytes", "last_units", "last_log"):

@@ -324,6 +324,7 @@ with tab_generate:
                             log_text=st.session_state["last_log"])
                         st.session_state["plan_current"] = {"id": saved["id"], "name": saved["name"]}
                         st.session_state.pop("myplans_cache", None)
+                        st.session_state.pop("myplans_list", None)  # refresh the plan list
                     except plans_db.SessionExpired:
                         st.session_state["plan_save_error"] = ("Your session expired, so this plan wasn't saved. "
                                                                "Download the Excel below, then log in again.")
@@ -350,6 +351,9 @@ with tab_generate:
 
 # Map tab is filled after the Generate tab so a plan created in this run shows up immediately.
 with tab_map:
+    if user:  # pick any saved plan to show on the map
+        from my_plans_view import render_plan_picker
+        render_plan_picker()
     render_map_tab(st.session_state.get("last_xlsx_bytes"))
 
 # My plans is filled last so a plan saved in this run is already in the list.
