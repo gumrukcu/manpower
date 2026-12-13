@@ -23,6 +23,7 @@ import json
 
 import streamlit.components.v1 as components
 from folium.plugins import Fullscreen, PolyLineTextPath
+from timefmt import clock
 
 WEEKDAY_ORDER = {"Mon": 0, "Tue": 1, "Wed": 2, "Thu": 3, "Fri": 4, "Sat": 5, "Sun": 6}
 ALL = "All"
@@ -122,12 +123,12 @@ def add_times(df: pd.DataFrame, start: dtime) -> pd.DataFrame:
         n = len(g)
         for i, (_, r) in enumerate(g.iterrows()):
             t += timedelta(minutes=float(r.get("ActualTravel") or 0.0))
-            arr.append(t.strftime("%H:%M"))
+            arr.append(clock(t))
             t += timedelta(minutes=float(r.get("Duration") or 0.0))
-            dep.append(t.strftime("%H:%M"))
+            dep.append(clock(t))
             has_base = pd.notna(r.get("BaseLat")) and pd.notna(r.get("BaseLong"))
             if i == n - 1 and has_base:     # home-base plans: time back at the base
-                back.append((t + timedelta(minutes=float(r.get("ReturnTravel") or 0.0))).strftime("%H:%M"))
+                back.append(clock(t + timedelta(minutes=float(r.get("ReturnTravel") or 0.0))))
             else:
                 back.append("")
     out["Arrive"] = arr
@@ -354,7 +355,10 @@ def render_map_tab(xlsx_bytes: Optional[bytes]):
     # ---- filters ----
     f1, f2, f3, f4 = st.columns([1, 1.2, 2.2, 1.6])
     weeks = sorted(sched["Week"].unique())
-    week = f1.selectbox("Week", [ALL] + [f"Week {w}" for w in weeks], index=1 if len(weeks) else 0)
+    # Always opens on one week (Week 1), also when another plan is opened; "All weeks" is last.
+    week = f1.selectbox("Week", [f"Week {w}" for w in weeks] + [ALL], index=0,
+                        format_func=lambda w: "All weeks" if w == ALL else w,
+                        key=f"map_week_{hash(xlsx_bytes) & 0xffffffff}")
     week_n = None if week == ALL else int(week.split()[1])
     day_pool = sched if week_n is None else sched[sched["Week"] == week_n]
     day_options = sorted(day_pool["Day"].unique(), key=day_sort_key)
@@ -373,7 +377,8 @@ def render_map_tab(xlsx_bytes: Optional[bytes]):
     cluster_sel = g2.multiselect("Cluster", sorted(sched["Cluster"].unique(), key=lambda c: (len(c), c)),
                                  placeholder="All clusters") if "Cluster" in sched.columns else []
     tile_name = g3.selectbox("Map style", list(TILES), index=0)
-    start = g4.time_input("Day starts at", value=dtime(9, 0), step=900)
+    start_opts = [dtime(h, m) for h in range(5, 13) for m in (0, 15, 30, 45)]
+    start = g4.selectbox("Day starts at", start_opts, index=start_opts.index(dtime(9, 0)), format_func=clock)
 
     df = day_pool if day == ALL else day_pool[day_pool["Day"] == day]
     if merch_sel:

@@ -11,6 +11,7 @@ import streamlit as st
 
 import plans_db
 from results_view import render_results_summary
+from timefmt import iso_text
 from user_auth import logout
 
 XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
@@ -22,10 +23,7 @@ def _session_expired():
 
 
 def _fmt_time(iso: str) -> str:
-    try:
-        return datetime.fromisoformat(str(iso).replace("Z", "+00:00")).strftime("%b %d, %Y %H:%M UTC")
-    except Exception:
-        return str(iso)
+    return iso_text(iso)
 
 
 def _safe_filename(name: str) -> str:
@@ -99,7 +97,9 @@ def render_plan_picker() -> None:
     if not plans:
         return
 
-    names = {p["id"]: f'{p["name"]}  ·  {_fmt_time(p["created_at"])}' for p in plans}
+    # add the creation time unless the name already ends with it (the suggested names do)
+    names = {p["id"]: p["name"] if p["name"].endswith(_fmt_time(p["created_at"]).rsplit(" ", 1)[0])
+             else f'{p["name"]}  ·  {_fmt_time(p["created_at"])}' for p in plans}
     current = st.session_state.get("plan_current")
     options = []
     if current and current["id"] in names:
@@ -218,7 +218,8 @@ def render_my_plans() -> None:
     if b1.button("🗺️ Open on map", type="primary", use_container_width=True, key=f"open_{row['id']}"):
         open_plan(row, output_bytes)
         # rerun so the Generate and Map tabs (drawn earlier on the page) show this plan too
-        st.session_state["flash"] = f"Opened “{row['name']}”. See it on the 🗺️ Map tab, and why it came out this way in ℹ️ How it works."
+        st.session_state["flash"] = f"Opened “{row['name']}”. ℹ️ How it works explains why it came out this way."
+        st.session_state["goto_map"] = True     # app.py switches to the Map tab
         st.rerun()
     b2.download_button("⬇️ Plan Excel", data=output_bytes, mime=XLSX_MIME, use_container_width=True,
                        file_name=f"{_safe_filename(row['name'])}.xlsx", key=f"dl_out_{row['id']}")
