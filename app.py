@@ -6,9 +6,9 @@ import os, io, sys, tempfile, subprocess
 import pandas as pd
 import streamlit as st
 
-from datetime import datetime, timezone
 
 from how_it_works_view import render_how_it_works
+from timefmt import now_text
 from map_view import render_map_tab
 from results_view import compute_summary, render_results_summary
 from user_auth import accounts_enabled, render_user_badge, require_login
@@ -163,7 +163,7 @@ with tab_generate:
             src = uploaded.name if uploaded is not None else ""
             if st.session_state.get("plan_name_src") != src or "plan_name_input" not in st.session_state:
                 st.session_state["plan_name_input"] = (f"{os.path.splitext(src)[0]} · " if src else "Plan · ") + \
-                    datetime.now(timezone.utc).strftime("%b %d, %Y %H:%M")
+                    now_text()
                 st.session_state["plan_name_src"] = src
             plan_name = st.text_input("Plan name", key="plan_name_input", max_chars=200,
                                       help="The plan is saved under this name in 📁 My plans when you run it.")
@@ -406,3 +406,15 @@ if tab_plans is not None:
     with tab_plans:
         from my_plans_view import render_my_plans
         render_my_plans()
+
+# "Open on map" in My plans: switch to the Map tab. Streamlit can't select a tab from Python,
+# so a tiny script clicks the Map tab button once the page is drawn.
+if st.session_state.pop("goto_map", False):
+    import streamlit.components.v1 as components
+    components.html("""<script>
+      (function go(n) {
+        const tabs = Array.from(window.parent.document.querySelectorAll('button[data-baseweb="tab"]'));
+        const t = tabs.find(b => b.innerText.trim().endsWith("Map"));
+        if (t) { t.click(); window.parent.scrollTo(0, 0); } else if (n > 0) { setTimeout(() => go(n - 1), 100); }
+      })(40);
+    </script>""", height=0)
