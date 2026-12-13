@@ -4,14 +4,15 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+import re
+from datetime import datetime, timezone
 
 import pandas as pd
 import streamlit as st
 
 import plans_db
 from results_view import render_results_summary
-from timefmt import iso_text
+from timefmt import date_time, iso_text
 from user_auth import logout
 
 XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
@@ -51,7 +52,32 @@ def get_plans_list() -> list:
     if cached and now - cached[0] < _LIST_TTL_SECONDS:
         return cached[1]
     plans = plans_db.list_plans()
+    plans = _upgrade_old_names(plans)
     st.session_state["myplans_list"] = (now, plans)
+    return plans
+
+
+# Plans named before the AM/PM change end with a 24-hour UTC time, e.g. "us_demo · Dec 11, 2026 18:30".
+_OLD_NAME = re.compile(r"^(.*· )([A-Z][a-z]{2} \d{2}, \d{4} \d{2}:\d{2})$")
+
+
+def _upgrade_old_names(plans: list) -> list:
+    """Once per session: rename those plans to the app's time zone with AM/PM
+    ("us_demo · Dec 11, 2026 1:30 PM"). Names the user typed themselves don't match and are kept."""
+    if st.session_state.get("myplans_names_upgraded"):
+        return plans
+    st.session_state["myplans_names_upgraded"] = True
+    for p in plans:
+        m = _OLD_NAME.match(p.get("name") or "")
+        if not m:
+            continue
+        try:
+            when = datetime.strptime(m.group(2), "%b %d, %Y %H:%M").replace(tzinfo=timezone.utc)
+            new_name = m.group(1) + date_time(when, with_zone=False)
+            plans_db.rename_plan(p["id"], new_name)
+            p["name"] = new_name
+        except Exception:
+            pass   # keep the old name; it's only cosmetic
     return plans
 
 
