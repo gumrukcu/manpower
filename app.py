@@ -8,7 +8,7 @@ import streamlit as st
 
 
 from how_it_works_view import render_how_it_works
-from timefmt import now_text
+from timefmt import browser_tz, now_text
 from map_view import render_map_tab
 from results_view import compute_summary, render_results_summary
 from user_auth import accounts_enabled, render_user_badge, require_login
@@ -128,6 +128,7 @@ st.markdown(CSS, unsafe_allow_html=True)
 
 # Accounts: with Supabase configured, everyone must log in and plans are saved per user.
 # Without it (local mode) the app works as before and nothing is saved.
+browser_tz()   # remember the viewer's time zone while the browser reports it (not every rerun does)
 user = require_login()
 if user:
     render_user_badge(user)

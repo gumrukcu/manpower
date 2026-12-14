@@ -12,7 +12,7 @@ import streamlit as st
 
 import plans_db
 from results_view import render_results_summary
-from timefmt import date_time, iso_text
+from timefmt import browser_tz, date_time, iso_text
 from user_auth import logout
 
 XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
@@ -50,32 +50,49 @@ def get_plans_list() -> list:
     cached = st.session_state.get("myplans_list")
     now = datetime.now().timestamp()
     if cached and now - cached[0] < _LIST_TTL_SECONDS:
-        return cached[1]
+        return _upgrade_old_names(cached[1])   # no-op once done for this time zone
     plans = plans_db.list_plans()
     plans = _upgrade_old_names(plans)
     st.session_state["myplans_list"] = (now, plans)
     return plans
 
 
-# Plans named before the AM/PM change end with a 24-hour UTC time, e.g. "us_demo · Dec 11, 2026 18:30".
-_OLD_NAME = re.compile(r"^(.*· )([A-Z][a-z]{2} \d{2}, \d{4} \d{2}:\d{2})$")
+# Automatic plan names end with a date and time: "us_demo · Dec 11, 2026 1:30 PM"
+# (older ones with a 24-hour UTC time: "us_demo · Dec 11, 2026 18:30").
+_AUTO_SUFFIX = re.compile(r"^(.*· )([A-Z][a-z]{2} \d{1,2}, \d{4} (\d{1,2}:\d{2})( [AP]M)?)$")
 
 
 def _upgrade_old_names(plans: list) -> list:
-    """Once per session: rename those plans to the app's time zone with AM/PM
-    ("us_demo · Dec 11, 2026 1:30 PM"). Names the user typed themselves don't match and are kept."""
-    if st.session_state.get("myplans_names_upgraded"):
+    """Once per session (and time zone): put automatic plan names in the viewer's own time.
+    - 24-hour names (UTC) -> converted to the viewer's time with AM/PM.
+    - AM/PM names more than 45 min away from when the plan was saved (as seen on this computer),
+      i.e. written in another time zone -> the time the plan was saved, in the viewer's time.
+    Names the user typed themselves don't end with that pattern and are kept."""
+    tz = browser_tz()
+    if tz is None:          # not known yet (first run after login): try again on the next run
         return plans
-    st.session_state["myplans_names_upgraded"] = True
+    flag = f"myplans_names_tz_{tz.key}"
+    if st.session_state.get(flag):
+        return plans
+    st.session_state[flag] = True
     for p in plans:
-        m = _OLD_NAME.match(p.get("name") or "")
+        m = _AUTO_SUFFIX.match(p.get("name") or "")
         if not m:
             continue
         try:
-            when = datetime.strptime(m.group(2), "%b %d, %Y %H:%M").replace(tzinfo=timezone.utc)
+            if m.group(4):     # AM/PM: compare with the saved time, on this computer's clock
+                shown = datetime.strptime(m.group(2), "%b %d, %Y %I:%M %p")
+                saved = datetime.fromisoformat(str(p["created_at"]).replace("Z", "+00:00"))
+                saved_local = saved.astimezone(tz).replace(tzinfo=None)
+                if abs((shown - saved_local).total_seconds()) <= 45 * 60:
+                    continue
+                when = saved
+            else:              # old 24-hour UTC name
+                when = datetime.strptime(m.group(2), "%b %d, %Y %H:%M").replace(tzinfo=timezone.utc)
             new_name = m.group(1) + date_time(when, with_zone=False)
-            plans_db.rename_plan(p["id"], new_name)
-            p["name"] = new_name
+            if new_name != p["name"]:
+                plans_db.rename_plan(p["id"], new_name)
+                p["name"] = new_name
         except Exception:
             pass   # keep the old name; it's only cosmetic
     return plans
